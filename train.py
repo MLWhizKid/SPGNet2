@@ -2,6 +2,7 @@ import warnings
 warnings.filterwarnings("ignore",category=DeprecationWarning)
 import argparse
 import os
+import sys
 import numpy as np
 import torch
 from torch import optim
@@ -62,6 +63,13 @@ def parse_ce_weights(ce_weights_text: str, n_classes: int) -> list[float] | None
     if len(vals) != n_classes:
         raise ValueError(f"--ce_weights expects {n_classes} values, got {len(vals)}: {vals}")
     return vals
+
+
+def log_line(msg: str, use_pbar: bool):
+    if use_pbar:
+        tqdm.write(msg)
+    else:
+        print(msg)
 
 
 class SmokePitDataset(Dataset):
@@ -595,6 +603,8 @@ def train_smoke(args):
     use_dice_loss = bool(int(args.use_dice_loss))
     dice_include_background = bool(int(args.dice_include_background))
     dice_lambda = float(args.dice_lambda)
+    log_every_steps = int(args.log_every_steps) if args.log_every_steps and args.log_every_steps > 0 else 0
+    use_pbar = not args.no_pbar
 
     data_root = Path(args.data_root)
     train_root = data_root / "train"
@@ -606,11 +616,15 @@ def train_smoke(args):
         if dst < 0 or dst >= args.n_classes:
             raise ValueError(f"mask_map value {src}:{dst} is outside [0, {args.n_classes - 1}]")
 
+    root_logger = logging.getLogger()
+    prev_log_level = root_logger.level
+    root_logger.setLevel(logging.WARNING)
     train_set = SmokePitDataset(train_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
     val_set = SmokePitDataset(val_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
+    root_logger.setLevel(prev_log_level)
 
     raw_unique, mapped_unique = train_set.inspect_mapping(0)
-    logging.info(f"mask unique raw->mapped (sample0): {raw_unique} -> {mapped_unique}")
+    log_line(f"mask unique raw->mapped (sample0): {raw_unique} -> {mapped_unique}", use_pbar=use_pbar)
 
     shape_prior = build_smoke_shape_prior(train_set, device=device)
     shape_nclasses = int(shape_prior.size(3))
@@ -618,7 +632,7 @@ def train_smoke(args):
     number_points = train_set.number_points
 
     if SPGNet is None:
-        logging.warning(f"SPGNet import failed, using smoke fallback net: {SPGNET_IMPORT_ERROR}")
+        log_line(f"WARNING: SPGNet import failed, using smoke fallback net: {SPGNET_IMPORT_ERROR}", use_pbar=use_pbar)
         net = SmokeFallbackNet(
             in_channels=args.in_channels,
             n_classes=args.n_classes,
@@ -675,88 +689,126 @@ def train_smoke(args):
     last_ckpt = out_dir / "last.pth"
     best_metric = -1.0
 
-    logging.info(
+    log_line(
         f"Smoke mode: epochs={smoke_epochs}, batch_size={smoke_batch_size}, "
         f"num_workers={smoke_num_workers}, max_steps={max_steps if max_steps > 0 else 'all'}, "
-        f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}"
+        f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}, "
+        f"log_every_steps={log_every_steps}",
+        use_pbar=use_pbar,
     )
-    logging.info(f"Using ce_weights: {ce_weights_vals if ce_weights_vals is not None else 'None'}")
-    logging.info(
+    log_line(f"Using ce_weights: {ce_weights_vals if ce_weights_vals is not None else 'None'}", use_pbar=use_pbar)
+    log_line(
         f"Using dice_loss: {int(use_dice_loss)}, include_background: {int(dice_include_background)}, "
-        f"dice_lambda: {dice_lambda}"
+        f"dice_lambda: {dice_lambda}",
+        use_pbar=use_pbar,
     )
 
     collapse_bg_epochs = 0
-    for epoch in range(1, smoke_epochs + 1):
-        net.train()
-        for step, batch in enumerate(train_loader, start=1):
-            if max_steps > 0 and step > max_steps:
-                break
+    epoch_pbar = tqdm(
+        total=smoke_epochs,
+        desc="Epochs",
+        unit="epoch",
+        dynamic_ncols=True,
+        disable=not use_pbar,
+        file=sys.stdout,
+    )
+    try:
+        for epoch in range(1, smoke_epochs + 1):
+            net.train()
+            epoch_loss = 0.0
+            epoch_steps = 0
+            for step, batch in enumerate(train_loader, start=1):
+                if max_steps > 0 and step > max_steps:
+                    break
 
-            images = batch["image"].to(device=device, dtype=torch.float32)
-            true_masks = batch["mask"].to(device=device, dtype=torch.long)
-            true_lmks = batch["lmk"].to(device=device, dtype=torch.float32)
+                images = batch["image"].to(device=device, dtype=torch.float32)
+                true_masks = batch["mask"].to(device=device, dtype=torch.long)
+                true_lmks = batch["lmk"].to(device=device, dtype=torch.float32)
 
-            shape_class_pred, lmks_pred, fine_lmks, segmap = net(images)
-            true_shape_class = torch.ones(
-                (images.size(0), shape_class_pred.size(1)),
+                shape_class_pred, lmks_pred, fine_lmks, segmap = net(images)
+                true_shape_class = torch.ones(
+                    (images.size(0), shape_class_pred.size(1)),
+                    device=device,
+                    dtype=torch.float32,
+                )
+
+                loss1 = criterion_class(shape_class_pred, true_shape_class)
+                loss2 = criterion_lmks(lmks_pred, true_lmks)
+                loss3 = criterion_lmks_fine(fine_lmks[-3], true_lmks)
+                loss4 = criterion_lmks_fine(fine_lmks[-2], true_lmks)
+                loss5 = criterion_lmks_fine(fine_lmks[-1], true_lmks)
+                seg_ce = criterion_segmap(segmap, true_masks)
+                seg_dice = torch.tensor(0.0, device=device)
+                if use_dice_loss:
+                    seg_prob = F.softmax(segmap, dim=1).float()
+                    seg_target = F.one_hot(true_masks, args.n_classes).permute(0, 3, 1, 2).float()
+                    if not dice_include_background and seg_prob.size(1) > 1:
+                        seg_prob = seg_prob[:, 1:, ...]
+                        seg_target = seg_target[:, 1:, ...]
+                    seg_dice = dice_loss(seg_prob, seg_target, multiclass=True)
+                loss6 = seg_ce + dice_lambda * seg_dice
+                loss = loss1 + loss2 + loss3 + loss4 + loss5 + loss6
+
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += float(loss.item())
+                epoch_steps += 1
+                if log_every_steps > 0 and step % log_every_steps == 0:
+                    step_total = max_steps if max_steps > 0 else len(train_loader)
+                    log_line(
+                        f"epoch {epoch}/{smoke_epochs} step {step}/{step_total} loss={loss.item():.6f}",
+                        use_pbar=use_pbar,
+                    )
+
+            per_class_dice, mean_fg_dice, pred_unique, pred_fg_ratio, gt_fg_ratio = evaluate_smoke(
+                net,
+                val_loader,
                 device=device,
-                dtype=torch.float32,
+                n_classes=args.n_classes,
+                max_val_batches=max_val_batches,
             )
+            if pred_fg_ratio < 1e-4:
+                collapse_bg_epochs += 1
+            else:
+                collapse_bg_epochs = 0
+            collapse_flag = collapse_bg_epochs >= 2
 
-            loss1 = criterion_class(shape_class_pred, true_shape_class)
-            loss2 = criterion_lmks(lmks_pred, true_lmks)
-            loss3 = criterion_lmks_fine(fine_lmks[-3], true_lmks)
-            loss4 = criterion_lmks_fine(fine_lmks[-2], true_lmks)
-            loss5 = criterion_lmks_fine(fine_lmks[-1], true_lmks)
-            seg_ce = criterion_segmap(segmap, true_masks)
-            seg_dice = torch.tensor(0.0, device=device)
-            if use_dice_loss:
-                seg_prob = F.softmax(segmap, dim=1).float()
-                seg_target = F.one_hot(true_masks, args.n_classes).permute(0, 3, 1, 2).float()
-                if not dice_include_background and seg_prob.size(1) > 1:
-                    seg_prob = seg_prob[:, 1:, ...]
-                    seg_target = seg_target[:, 1:, ...]
-                seg_dice = dice_loss(seg_prob, seg_target, multiclass=True)
-            loss6 = seg_ce + dice_lambda * seg_dice
-            loss = loss1 + loss2 + loss3 + loss4 + loss5 + loss6
+            if mean_fg_dice >= best_metric:
+                best_metric = mean_fg_dice
+                torch.save(net.state_dict(), str(best_ckpt))
 
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            step_total = max_steps if max_steps > 0 else len(train_loader)
-            logging.info(f"epoch {epoch}/{smoke_epochs} train step {step}/{step_total} loss={loss.item():.6f}")
+            avg_loss = (epoch_loss / epoch_steps) if epoch_steps > 0 else 0.0
+            dice1 = per_class_dice.get("dice_1", 0.0)
+            dice2 = per_class_dice.get("dice_2", 0.0)
+            summary = (
+                f"epoch {epoch}/{smoke_epochs} avg_loss={avg_loss:.6f} "
+                f"dice1={dice1:.6f} dice2={dice2:.6f} mean_fg_dice={mean_fg_dice:.6f} "
+                f"pred_fg_ratio={pred_fg_ratio:.6f} gt_fg_ratio={gt_fg_ratio:.6f} "
+                f"best_score={best_metric:.6f}"
+            )
+            if collapse_flag:
+                summary += " warning=collapse_to_background"
 
-        per_class_dice, mean_fg_dice, pred_unique, pred_fg_ratio, gt_fg_ratio = evaluate_smoke(
-            net,
-            val_loader,
-            device=device,
-            n_classes=args.n_classes,
-            max_val_batches=max_val_batches,
-        )
-        logging.info(f"epoch {epoch}/{smoke_epochs} per_class_dice={per_class_dice}")
-        logging.info(
-            f"epoch {epoch}/{smoke_epochs} pred_unique={pred_unique} "
-            f"pred_fg_ratio={pred_fg_ratio:.6f} gt_fg_ratio={gt_fg_ratio:.6f}"
-        )
-        logging.info(f"epoch {epoch}/{smoke_epochs} mean_fg_dice={mean_fg_dice:.6f}")
-        if pred_fg_ratio < 1e-4:
-            collapse_bg_epochs += 1
-        else:
-            collapse_bg_epochs = 0
-        if collapse_bg_epochs >= 2:
-            logging.warning("WARNING: collapse_to_background")
-
-        if mean_fg_dice >= best_metric:
-            best_metric = mean_fg_dice
-            torch.save(net.state_dict(), str(best_ckpt))
-            logging.info(f"Saved best checkpoint: {best_ckpt}")
+            if use_pbar:
+                epoch_pbar.set_postfix(
+                    {
+                        "loss": f"{avg_loss:.4f}",
+                        "mfg": f"{mean_fg_dice:.4f}",
+                        "pfg": f"{pred_fg_ratio:.4f}",
+                        "best": f"{best_metric:.4f}",
+                    }
+                )
+                epoch_pbar.update(1)
+            log_line(summary, use_pbar=use_pbar)
+    finally:
+        epoch_pbar.close()
 
     torch.save(net.state_dict(), str(last_ckpt))
-    logging.info(f"Saved last checkpoint: {last_ckpt}")
+    log_line(f"Saved last checkpoint: {last_ckpt}", use_pbar=use_pbar)
     if not best_ckpt.exists():
         torch.save(net.state_dict(), str(best_ckpt))
-        logging.info(f"Saved fallback best checkpoint: {best_ckpt}")
+        log_line(f"Saved fallback best checkpoint: {best_ckpt}", use_pbar=use_pbar)
 
 
 def build_arg_parser():
@@ -771,6 +823,8 @@ def build_arg_parser():
     ap.add_argument("--dice_include_background", type=int, default=0, help="1 to include bg class in Dice")
     ap.add_argument("--dice_lambda", type=float, default=1.0, help="Dice loss weight")
     ap.add_argument("--epochs", type=int, default=0)
+    ap.add_argument("--log_every_steps", type=int, default=0, help="0 disables step logs")
+    ap.add_argument("--no_pbar", action="store_true", help="Disable tqdm progress bar")
     ap.add_argument("--max_steps", type=int, default=0, help="0 means no limit per epoch")
     ap.add_argument("--max_val_batches", type=int, default=0, help="0 means no limit for validation")
     ap.add_argument("--out_dir", type=str, default="./checkpoint")
