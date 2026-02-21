@@ -65,6 +65,57 @@ def _read_list_file(p: Path) -> list[str]:
                 items.append(v)
         return items
 
+    if p.suffix.lower() == ".xlsx":
+        try:
+            from openpyxl import load_workbook
+        except Exception as e:
+            raise ImportError(
+                "Reading .xlsx split lists requires openpyxl. "
+                "Install it with: pip install openpyxl"
+            ) from e
+
+        wb = load_workbook(filename=p, read_only=True, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        rows = []
+        for r in ws.iter_rows(values_only=True):
+            rows.append([("" if c is None else str(c).strip()) for c in r])
+        wb.close()
+
+        if not rows:
+            return []
+
+        first = rows[0]
+        first_has_filelike = any(Path(x).suffix.lower() in IMG_EXTS for x in first if x)
+        first_has_alpha = any(re.search(r"[A-Za-z_]", x) for x in first if x)
+
+        header = None
+        start = 0
+        if (not first_has_filelike) and first_has_alpha:
+            header = [x.lower() for x in first]
+            start = 1
+
+        idx = 0
+        if header is not None:
+            for i, h in enumerate(header):
+                if any(k in h for k in ["image", "img", "file", "filename", "name", "frame", "path"]):
+                    idx = i
+                    break
+
+        print(f"[DEBUG] xlsx header ({p}): {first}")
+        print(f"[DEBUG] xlsx selected column index ({p}): {idx}")
+
+        items = []
+        for r in rows[start:]:
+            if len(r) <= idx:
+                continue
+            cell = r[idx]
+            if not cell:
+                continue
+            v = _clean_item(cell)
+            if v and v.lower() not in {"nan", "none"}:
+                items.append(v)
+        return items
+
     raise ValueError(f"Unsupported list file type: {p}")
 
 def _resolve_file(root: Path, item: str) -> Path:
@@ -100,6 +151,8 @@ def _auto_pick_list(fold_dir: Path, kind: str) -> Path:
     for p in fold_dir.rglob("*.txt"):
         pats.append(p)
     for p in fold_dir.rglob("*.csv"):
+        pats.append(p)
+    for p in fold_dir.rglob("*.xlsx"):
         pats.append(p)
 
     def is_kind(p: Path) -> bool:
