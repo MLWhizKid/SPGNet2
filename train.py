@@ -589,6 +589,9 @@ def train_smoke(args):
     smoke_num_workers = int(args.num_workers) if args.num_workers is not None and args.num_workers >= 0 else 0
     max_steps = int(args.max_steps) if args.max_steps and args.max_steps > 0 else 0
     max_val_batches = int(args.max_val_batches) if args.max_val_batches and args.max_val_batches > 0 else 0
+    use_dice_loss = bool(int(args.use_dice_loss))
+    dice_include_background = bool(int(args.dice_include_background))
+    dice_lambda = float(args.dice_lambda)
 
     data_root = Path(args.data_root)
     train_root = data_root / "train"
@@ -675,6 +678,10 @@ def train_smoke(args):
         f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}"
     )
     logging.info(f"Using ce_weights: {ce_weights_vals if ce_weights_vals is not None else 'None'}")
+    logging.info(
+        f"Using dice_loss: {int(use_dice_loss)}, include_background: {int(dice_include_background)}, "
+        f"dice_lambda: {dice_lambda}"
+    )
 
     for epoch in range(1, smoke_epochs + 1):
         net.train()
@@ -698,11 +705,16 @@ def train_smoke(args):
             loss3 = criterion_lmks_fine(fine_lmks[-3], true_lmks)
             loss4 = criterion_lmks_fine(fine_lmks[-2], true_lmks)
             loss5 = criterion_lmks_fine(fine_lmks[-1], true_lmks)
-            loss6 = criterion_segmap(segmap, true_masks) + dice_loss(
-                F.softmax(segmap, dim=1).float(),
-                F.one_hot(true_masks, args.n_classes).permute(0, 3, 1, 2).float(),
-                multiclass=True,
-            )
+            seg_ce = criterion_segmap(segmap, true_masks)
+            seg_dice = torch.tensor(0.0, device=device)
+            if use_dice_loss:
+                seg_prob = F.softmax(segmap, dim=1).float()
+                seg_target = F.one_hot(true_masks, args.n_classes).permute(0, 3, 1, 2).float()
+                if not dice_include_background and seg_prob.size(1) > 1:
+                    seg_prob = seg_prob[:, 1:, ...]
+                    seg_target = seg_target[:, 1:, ...]
+                seg_dice = dice_loss(seg_prob, seg_target, multiclass=True)
+            loss6 = seg_ce + dice_lambda * seg_dice
             loss = loss1 + loss2 + loss3 + loss4 + loss5 + loss6
 
             optimizer.zero_grad(set_to_none=True)
@@ -742,6 +754,9 @@ def build_arg_parser():
     ap.add_argument("--in_channels", type=int, default=3)
     ap.add_argument("--mask_map", type=str, default="0:0,255:1")
     ap.add_argument("--ce_weights", type=str, default="", help="Comma-separated CE class weights, e.g. 0.1,1.0,2.0")
+    ap.add_argument("--use_dice_loss", type=int, default=1, help="1 to use multiclass Dice with CE, 0 to disable")
+    ap.add_argument("--dice_include_background", type=int, default=0, help="1 to include bg class in Dice")
+    ap.add_argument("--dice_lambda", type=float, default=1.0, help="Dice loss weight")
     ap.add_argument("--epochs", type=int, default=0)
     ap.add_argument("--max_steps", type=int, default=0, help="0 means no limit per epoch")
     ap.add_argument("--max_val_batches", type=int, default=0, help="0 means no limit for validation")
