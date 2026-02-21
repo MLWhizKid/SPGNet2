@@ -223,6 +223,7 @@ def evaluate_smoke(net, dataloader, device, n_classes: int, max_val_batches: int
     unions = np.zeros(n_classes, dtype=np.float64)
     pred_unique = set()
     fg_pixels = 0.0
+    gt_fg_pixels = 0.0
     total_pixels = 0.0
     with torch.no_grad():
         for i, batch in enumerate(dataloader):
@@ -234,6 +235,7 @@ def evaluate_smoke(net, dataloader, device, n_classes: int, max_val_batches: int
             pred = segmap.argmax(dim=1)
             pred_unique.update(int(v) for v in pred.unique().detach().cpu().tolist())
             fg_pixels += float((pred > 0).sum().item())
+            gt_fg_pixels += float((true_masks > 0).sum().item())
             total_pixels += float(pred.numel())
 
             for cls in range(n_classes):
@@ -255,7 +257,8 @@ def evaluate_smoke(net, dataloader, device, n_classes: int, max_val_batches: int
 
     mean_fg_dice = float(np.mean(fg_dices)) if fg_dices else 0.0
     pred_fg_ratio = float(fg_pixels / total_pixels) if total_pixels > 0 else 0.0
-    return per_class_dice, mean_fg_dice, sorted(pred_unique), pred_fg_ratio
+    gt_fg_ratio = float(gt_fg_pixels / total_pixels) if total_pixels > 0 else 0.0
+    return per_class_dice, mean_fg_dice, sorted(pred_unique), pred_fg_ratio, gt_fg_ratio
 
 
 class SmokeFallbackNet(nn.Module):
@@ -683,6 +686,7 @@ def train_smoke(args):
         f"dice_lambda: {dice_lambda}"
     )
 
+    collapse_bg_epochs = 0
     for epoch in range(1, smoke_epochs + 1):
         net.train()
         for step, batch in enumerate(train_loader, start=1):
@@ -723,7 +727,7 @@ def train_smoke(args):
             step_total = max_steps if max_steps > 0 else len(train_loader)
             logging.info(f"epoch {epoch}/{smoke_epochs} train step {step}/{step_total} loss={loss.item():.6f}")
 
-        per_class_dice, mean_fg_dice, pred_unique, pred_fg_ratio = evaluate_smoke(
+        per_class_dice, mean_fg_dice, pred_unique, pred_fg_ratio, gt_fg_ratio = evaluate_smoke(
             net,
             val_loader,
             device=device,
@@ -731,8 +735,17 @@ def train_smoke(args):
             max_val_batches=max_val_batches,
         )
         logging.info(f"epoch {epoch}/{smoke_epochs} per_class_dice={per_class_dice}")
-        logging.info(f"epoch {epoch}/{smoke_epochs} pred_unique={pred_unique} pred_fg_ratio={pred_fg_ratio:.6f}")
+        logging.info(
+            f"epoch {epoch}/{smoke_epochs} pred_unique={pred_unique} "
+            f"pred_fg_ratio={pred_fg_ratio:.6f} gt_fg_ratio={gt_fg_ratio:.6f}"
+        )
         logging.info(f"epoch {epoch}/{smoke_epochs} mean_fg_dice={mean_fg_dice:.6f}")
+        if pred_fg_ratio < 1e-4:
+            collapse_bg_epochs += 1
+        else:
+            collapse_bg_epochs = 0
+        if collapse_bg_epochs >= 2:
+            logging.warning("WARNING: collapse_to_background")
 
         if mean_fg_dice >= best_metric:
             best_metric = mean_fg_dice
