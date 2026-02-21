@@ -1,5 +1,7 @@
 import warnings
 warnings.filterwarnings("ignore",category=DeprecationWarning)
+import argparse
+import os
 import numpy as np
 import torch
 from torch import optim
@@ -7,17 +9,23 @@ import torch.nn as nn
 from Active_shape_model import *
 from utils.data_loading import BasicDataset
 from pathlib import Path
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 import logging
 from tqdm import tqdm
-from fusion_net.net import SPGNet
-from evaluate import evaluate1
 from torch import Tensor
 import torch.nn.functional as F
 from sklearn.metrics import pairwise_distances
 from utils.cluster import custom_distance,total_procrustes_analysis
 from sklearn.cluster import AgglomerativeClustering
 import re
+from PIL import Image
+
+try:
+    from fusion_net.net import SPGNet
+    SPGNET_IMPORT_ERROR = None
+except Exception as _spgnet_error:
+    SPGNet = None
+    SPGNET_IMPORT_ERROR = _spgnet_error
     
 
 train_dir_img = Path('./dataset/train/imgs/')
@@ -27,6 +35,226 @@ train_dir_lmk = Path('./dataset/train/lmks/')
 val_dir_img = Path('./dataset/train/imgs/')
 val_dir_mask = Path('./dataset/train/masks/')
 val_dir_lmk = Path('./dataset/train/lmks/')
+
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+
+def parse_mask_map(mask_map_text: str) -> dict[int, int]:
+    mapping: dict[int, int] = {}
+    for pair in mask_map_text.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if ":" not in pair:
+            raise ValueError(f"Invalid mask_map entry '{pair}', expected src:dst")
+        src, dst = pair.split(":", 1)
+        mapping[int(src.strip())] = int(dst.strip())
+    if not mapping:
+        raise ValueError("mask_map cannot be empty")
+    return mapping
+
+
+class SmokePitDataset(Dataset):
+    def __init__(
+        self,
+        split_root: Path,
+        in_channels: int,
+        mask_map: dict[int, int],
+        image_size: int = 256,
+    ):
+        self.split_root = Path(split_root)
+        self.images_dir = self.split_root / "imgs"
+        self.masks_dir = self.split_root / "masks"
+        self.lmks_dir = self.split_root / "lmks"
+        self.in_channels = in_channels
+        self.mask_map = mask_map
+        self.image_size = image_size
+
+        for p in [self.images_dir, self.masks_dir, self.lmks_dir]:
+            if not p.exists():
+                raise FileNotFoundError(f"Missing required directory: {p}")
+
+        self.samples = []
+        for img_path in sorted(self.images_dir.iterdir()):
+            if not img_path.is_file() or img_path.suffix.lower() not in IMG_EXTS:
+                continue
+            stem = img_path.stem
+            mask_path = self._resolve_file(self.masks_dir, stem)
+            lmk_path = self.lmks_dir / f"{stem}.npy"
+            if not mask_path.exists():
+                raise FileNotFoundError(f"Missing mask for {stem} under {self.masks_dir}")
+            if not lmk_path.exists():
+                raise FileNotFoundError(f"Missing landmark for {stem}: {lmk_path}")
+            m = re.findall(r"\d+", stem)
+            id_number = int("".join(m)) if m else 0
+            self.samples.append(
+                {
+                    "id": stem,
+                    "id_number": id_number,
+                    "img_path": img_path,
+                    "mask_path": mask_path,
+                    "lmk_path": lmk_path,
+                }
+            )
+
+        if not self.samples:
+            raise RuntimeError(f"No images found under {self.images_dir}")
+
+        sample_lmk = np.load(self.samples[0]["lmk_path"])
+        if sample_lmk.ndim != 2 or sample_lmk.shape[1] != 2:
+            raise ValueError(f"Landmark must be Nx2, got {sample_lmk.shape} from {self.samples[0]['lmk_path']}")
+        self.number_points = int(sample_lmk.shape[0])
+
+        logging.info(f"Smoke dataset '{self.split_root.name}': {len(self.samples)} samples")
+
+    @staticmethod
+    def _resolve_file(folder: Path, stem: str) -> Path:
+        for ext in IMG_EXTS:
+            p = folder / f"{stem}{ext}"
+            if p.exists():
+                return p
+        return folder / f"{stem}.png"
+
+    def __len__(self):
+        return len(self.samples)
+
+    def _load_raw_mask(self, mask_path: Path) -> np.ndarray:
+        mask = Image.open(mask_path).convert("L")
+        mask = mask.resize((self.image_size, self.image_size), resample=Image.NEAREST)
+        return np.asarray(mask, dtype=np.uint8)
+
+    def _map_mask(self, raw_mask: np.ndarray, sample_id: str) -> np.ndarray:
+        mapped = np.full(raw_mask.shape, fill_value=-1, dtype=np.int64)
+        for src, dst in self.mask_map.items():
+            mapped[raw_mask == src] = dst
+        unknown = np.unique(raw_mask[mapped < 0])
+        if unknown.size > 0:
+            raise ValueError(
+                f"Mask has unmapped values for sample {sample_id}: {unknown.tolist()}, mask_map={self.mask_map}"
+            )
+        return mapped
+
+    def inspect_mapping(self, idx: int = 0) -> tuple[list[int], list[int]]:
+        sample = self.samples[idx]
+        raw = self._load_raw_mask(sample["mask_path"])
+        mapped = self._map_mask(raw, sample["id"])
+        return sorted(np.unique(raw).tolist()), sorted(np.unique(mapped).tolist())
+
+    def load_all_landmarks(self) -> np.ndarray:
+        lmks = []
+        for sample in self.samples:
+            lmk = np.load(sample["lmk_path"]).astype(np.float32)
+            if lmk.ndim != 2 or lmk.shape[1] != 2:
+                raise ValueError(f"Landmark must be Nx2, got {lmk.shape} from {sample['lmk_path']}")
+            lmks.append(lmk)
+        return np.stack(lmks, axis=0)
+
+    def __getitem__(self, idx):
+        sample = self.samples[idx]
+        img = Image.open(sample["img_path"]).convert("RGB")
+        img = img.resize((self.image_size, self.image_size), resample=Image.BILINEAR)
+        img_np = np.asarray(img, dtype=np.float32) / 255.0
+        if self.in_channels == 1:
+            img_np = img_np[..., :1]
+        elif self.in_channels == 3:
+            pass
+        else:
+            raise ValueError(f"Only in_channels=1 or 3 are supported in smoke mode, got {self.in_channels}")
+        img_np = img_np.transpose(2, 0, 1)
+
+        raw_mask = self._load_raw_mask(sample["mask_path"])
+        mapped_mask = self._map_mask(raw_mask, sample["id"])
+
+        lmk = np.load(sample["lmk_path"]).astype(np.float32)
+        if lmk.shape != (self.number_points, 2):
+            raise ValueError(
+                f"Landmark shape mismatch for {sample['id']}: expected {(self.number_points, 2)}, got {lmk.shape}"
+            )
+
+        return {
+            "id": sample["id"],
+            "id_number": sample["id_number"],
+            "image": torch.as_tensor(img_np.copy()).float().contiguous(),
+            "mask": torch.as_tensor(mapped_mask.copy()).long().contiguous(),
+            "lmk": torch.as_tensor(lmk.copy()).float().contiguous(),
+            "height": self.image_size,
+            "width": self.image_size,
+        }
+
+
+def build_smoke_shape_prior(train_set: SmokePitDataset, device: torch.device) -> torch.Tensor:
+    lmks = train_set.load_all_landmarks()
+    mean = lmks.mean(axis=0)
+    zeros = np.zeros_like(mean, dtype=np.float32)
+    # [n_evecs, n_points, 2, shape_nclasses] with one shape class for smoke
+    shape_prior = np.stack([mean, zeros], axis=0)[..., np.newaxis]
+    return torch.from_numpy(shape_prior).to(device=device)
+
+
+def compute_mean_fg_dice(pred: torch.Tensor, target: torch.Tensor, n_classes: int, eps: float = 1e-6) -> float:
+    class_scores = []
+    for cls in range(1, n_classes):
+        pred_c = (pred == cls).float()
+        target_c = (target == cls).float()
+        inter = (pred_c * target_c).sum(dim=(1, 2))
+        denom = pred_c.sum(dim=(1, 2)) + target_c.sum(dim=(1, 2))
+        valid = denom > 0
+        if valid.any():
+            dice = (2.0 * inter[valid] + eps) / (denom[valid] + eps)
+            class_scores.append(float(dice.mean().item()))
+    if not class_scores:
+        return 1.0
+    return float(np.mean(class_scores))
+
+
+def evaluate_smoke(net, dataloader, device, n_classes: int, max_val_batches: int):
+    net.eval()
+    fg_dices = []
+    pred_unique = []
+    pred_fg_ratio = 0.0
+    with torch.no_grad():
+        for i, batch in enumerate(dataloader):
+            if i >= max_val_batches:
+                break
+            images = batch["image"].to(device=device, dtype=torch.float32)
+            true_masks = batch["mask"].to(device=device, dtype=torch.long)
+            _, _, _, segmap = net(images)
+            pred = segmap.argmax(dim=1)
+            if not pred_unique:
+                pred_unique = sorted(int(v) for v in pred.unique().detach().cpu().tolist())
+                pred_fg_ratio = float((pred > 0).float().mean().item())
+            fg_dices.append(compute_mean_fg_dice(pred, true_masks, n_classes=n_classes))
+
+    net.train()
+    mean_fg_dice = float(np.mean(fg_dices)) if fg_dices else 0.0
+    return mean_fg_dice, pred_unique, pred_fg_ratio
+
+
+class SmokeFallbackNet(nn.Module):
+    def __init__(self, in_channels: int, n_classes: int, shape_nclasses: int, number_points: int, shape_prior: torch.Tensor):
+        super().__init__()
+        self.number_points = number_points
+        self.register_buffer("shape_prior_mean", shape_prior[0, :, :, 0].float())
+        self.encoder = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.class_head = nn.Linear(64, shape_nclasses)
+        self.lmk_head = nn.Linear(64, number_points * 2)
+        self.seg_head = nn.Conv2d(64, n_classes, kernel_size=1)
+
+    def forward(self, x):
+        feat = self.encoder(x)
+        pooled = self.pool(feat).flatten(1)
+        shape_class = torch.sigmoid(self.class_head(pooled))
+        lmks_delta = torch.tanh(self.lmk_head(pooled).view(-1, self.number_points, 2)) * 0.1
+        lmks = torch.clamp(self.shape_prior_mean.unsqueeze(0) + lmks_delta, 0.0, 1.0)
+        fine_lmks = [lmks, lmks, lmks]
+        segmap = self.seg_head(feat)
+        return shape_class, lmks, fine_lmks, segmap
 
 
 def dice_coeff(input: Tensor, target: Tensor, reduce_batch_first: bool = False, epsilon=1e-6):
@@ -204,6 +432,10 @@ def find_max_numbered_file(folder_path):
     return max_numbered_file_path
 
 def train(train_set,val_set,shapes,shapes_id,number_points):
+    from evaluate import evaluate1
+    if SPGNet is None:
+        raise ImportError(f"SPGNet import failed: {SPGNET_IMPORT_ERROR}")
+
     batch_size = 16
     epochs = 150
     learning_rate = 1e-4
@@ -319,29 +551,193 @@ def train(train_set,val_set,shapes,shapes_id,number_points):
 
         scheduler.step()
     print("max_dice = "+str(max_dice))         
+
+
+def train_smoke(args):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    smoke_epochs = 1
+    smoke_batch_size = 2
+    smoke_num_workers = 0
+    max_steps = 2
+    max_val_batches = 2
+
+    data_root = Path(args.data_root)
+    train_root = data_root / "train"
+    val_root = data_root / "val"
+
+    mask_map = parse_mask_map(args.mask_map)
+    for src, dst in mask_map.items():
+        if dst < 0 or dst >= args.n_classes:
+            raise ValueError(f"mask_map value {src}:{dst} is outside [0, {args.n_classes - 1}]")
+
+    train_set = SmokePitDataset(train_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
+    val_set = SmokePitDataset(val_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
+
+    raw_unique, mapped_unique = train_set.inspect_mapping(0)
+    logging.info(f"mask unique raw->mapped (sample0): {raw_unique} -> {mapped_unique}")
+
+    shape_prior = build_smoke_shape_prior(train_set, device=device)
+    shape_nclasses = int(shape_prior.size(3))
+    n_evecs = int(shape_prior.size(0))
+    number_points = train_set.number_points
+
+    if SPGNet is None:
+        logging.warning(f"SPGNet import failed, using smoke fallback net: {SPGNET_IMPORT_ERROR}")
+        net = SmokeFallbackNet(
+            in_channels=args.in_channels,
+            n_classes=args.n_classes,
+            shape_nclasses=shape_nclasses,
+            number_points=number_points,
+            shape_prior=shape_prior,
+        )
+    else:
+        net = SPGNet(
+            in_channels=args.in_channels,
+            n_classes=args.n_classes,
+            img_size=256,
+            shape_nclasses=shape_nclasses,
+            n_evecs=n_evecs,
+            shape_prior=shape_prior,
+            number_point=number_points,
+        )
+        if net.decoder.final_seg.out_channels != args.n_classes:
+            in_ch = net.decoder.final_seg.in_channels
+            kernel_size = net.decoder.final_seg.kernel_size
+            padding = net.decoder.final_seg.padding
+            net.decoder.final_seg = nn.Conv2d(in_ch, args.n_classes, kernel_size=kernel_size, padding=padding)
+    net.to(device=device)
+
+    optimizer = optim.AdamW(net.parameters(), lr=1e-4, betas=(0.9, 0.999), eps=1e-08, weight_decay=1e-6, amsgrad=False)
+    criterion_lmks = nn.L1Loss()
+    criterion_lmks_fine = nn.L1Loss()
+    criterion_class = nn.BCELoss()
+    criterion_segmap = nn.CrossEntropyLoss()
+
+    train_loader = DataLoader(
+        train_set,
+        batch_size=smoke_batch_size,
+        shuffle=True,
+        drop_last=False,
+        num_workers=smoke_num_workers,
+        pin_memory=False,
+    )
+    val_loader = DataLoader(
+        val_set,
+        batch_size=1,
+        shuffle=False,
+        drop_last=False,
+        num_workers=smoke_num_workers,
+        pin_memory=False,
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best_ckpt = out_dir / "best.pth"
+    last_ckpt = out_dir / "last.pth"
+    best_metric = -1.0
+
+    logging.info(
+        f"Smoke mode: epochs={smoke_epochs}, batch_size={smoke_batch_size}, "
+        f"num_workers={smoke_num_workers}, max_steps={max_steps}, max_val_batches={max_val_batches}"
+    )
+
+    for epoch in range(1, smoke_epochs + 1):
+        net.train()
+        for step, batch in enumerate(train_loader):
+            if step >= max_steps:
+                break
+
+            images = batch["image"].to(device=device, dtype=torch.float32)
+            true_masks = batch["mask"].to(device=device, dtype=torch.long)
+            true_lmks = batch["lmk"].to(device=device, dtype=torch.float32)
+
+            shape_class_pred, lmks_pred, fine_lmks, segmap = net(images)
+            true_shape_class = torch.ones(
+                (images.size(0), shape_class_pred.size(1)),
+                device=device,
+                dtype=torch.float32,
+            )
+
+            loss1 = criterion_class(shape_class_pred, true_shape_class)
+            loss2 = criterion_lmks(lmks_pred, true_lmks)
+            loss3 = criterion_lmks_fine(fine_lmks[-3], true_lmks)
+            loss4 = criterion_lmks_fine(fine_lmks[-2], true_lmks)
+            loss5 = criterion_lmks_fine(fine_lmks[-1], true_lmks)
+            loss6 = criterion_segmap(segmap, true_masks) + dice_loss(
+                F.softmax(segmap, dim=1).float(),
+                F.one_hot(true_masks, args.n_classes).permute(0, 3, 1, 2).float(),
+                multiclass=True,
+            )
+            loss = loss1 + loss2 + loss3 + loss4 + loss5 + loss6
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            logging.info(f"train step {step + 1}/{max_steps} loss={loss.item():.6f}")
+
+        mean_fg_dice, pred_unique, pred_fg_ratio = evaluate_smoke(
+            net,
+            val_loader,
+            device=device,
+            n_classes=args.n_classes,
+            max_val_batches=max_val_batches,
+        )
+        logging.info(f"pred_unique={pred_unique} pred_fg_ratio={pred_fg_ratio:.6f}")
+        logging.info(f"mean_fg_dice={mean_fg_dice:.6f}")
+
+        if mean_fg_dice >= best_metric:
+            best_metric = mean_fg_dice
+            torch.save(net.state_dict(), str(best_ckpt))
+            logging.info(f"Saved best checkpoint: {best_ckpt}")
+
+    torch.save(net.state_dict(), str(last_ckpt))
+    logging.info(f"Saved last checkpoint: {last_ckpt}")
+    if not best_ckpt.exists():
+        torch.save(net.state_dict(), str(best_ckpt))
+        logging.info(f"Saved fallback best checkpoint: {best_ckpt}")
+
+
+def build_arg_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--smoke", action="store_true", help="Run minimal smoke training on prepared data_root")
+    ap.add_argument("--data_root", type=str, default="", help="Prepared data root containing train/ and val/")
+    ap.add_argument("--n_classes", type=int, default=2)
+    ap.add_argument("--in_channels", type=int, default=3)
+    ap.add_argument("--mask_map", type=str, default="0:0,255:1")
+    ap.add_argument("--out_dir", type=str, default="./checkpoint")
+    ap.add_argument("--batch_size", type=int, default=16)
+    ap.add_argument("--num_workers", type=int, default=32)
+    return ap
                       
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
-    
-    number_points = 128
-    
-    train_set = BasicDataset(train_dir_img, train_dir_mask,train_dir_lmk, 1, shapes_id = None)
-    val_set = BasicDataset(val_dir_img, val_dir_mask,val_dir_lmk, 1, shapes_id = None)
-    lmk_dir = str(train_dir_lmk)
 
-    lmk_dir_name = []
-    for i in range(len(train_set)):
-        lmk_name = str(lmk_dir)+'/'+train_set[i]['id']+'_lmk.pts'
-        lmk_dir_name.append(lmk_name)
-    points,idlist = load_landmarks(lmk_dir_name,number_points=number_points)
-    points = points.reshape(points.shape[0], -1)
-    if number_points == 64:
-        data = points[:, :128]
-    elif number_points == 128:
-        data = points[:, :256]
-        
-    procrustes_distance_matrix = pairwise_distances(data, metric=custom_distance)
-    k = select_best_k(procrustes_distance_matrix)
-    shapes,shapes_id = generate_shapes(k,data,points,idlist,procrustes_distance_matrix,number_point=number_points)
-    train(train_set,val_set,shapes,shapes_id,number_points)
+    args = build_arg_parser().parse_args()
+    if args.smoke:
+        if not args.data_root:
+            raise ValueError("--data_root is required when --smoke is set")
+        train_smoke(args)
+    else:
+        number_points = 128
+
+        train_set = BasicDataset(train_dir_img, train_dir_mask,train_dir_lmk, 1, shapes_id = None)
+        val_set = BasicDataset(val_dir_img, val_dir_mask,val_dir_lmk, 1, shapes_id = None)
+        lmk_dir = str(train_dir_lmk)
+
+        lmk_dir_name = []
+        for i in range(len(train_set)):
+            lmk_name = str(lmk_dir)+'/'+train_set[i]['id']+'_lmk.pts'
+            lmk_dir_name.append(lmk_name)
+        points,idlist = load_landmarks(lmk_dir_name,number_points=number_points)
+        points = points.reshape(points.shape[0], -1)
+        if number_points == 64:
+            data = points[:, :128]
+        elif number_points == 128:
+            data = points[:, :256]
+
+        procrustes_distance_matrix = pairwise_distances(data, metric=custom_distance)
+        k = select_best_k(procrustes_distance_matrix)
+        shapes,shapes_id = generate_shapes(k,data,points,idlist,procrustes_distance_matrix,number_point=number_points)
+        train(train_set,val_set,shapes,shapes_id,number_points)
       
