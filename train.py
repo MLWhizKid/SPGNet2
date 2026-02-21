@@ -209,25 +209,43 @@ def compute_mean_fg_dice(pred: torch.Tensor, target: torch.Tensor, n_classes: in
 
 def evaluate_smoke(net, dataloader, device, n_classes: int, max_val_batches: int):
     net.eval()
-    fg_dices = []
-    pred_unique = []
-    pred_fg_ratio = 0.0
+    intersections = np.zeros(n_classes, dtype=np.float64)
+    unions = np.zeros(n_classes, dtype=np.float64)
+    pred_unique = set()
+    fg_pixels = 0.0
+    total_pixels = 0.0
     with torch.no_grad():
         for i, batch in enumerate(dataloader):
-            if i >= max_val_batches:
+            if max_val_batches > 0 and i >= max_val_batches:
                 break
             images = batch["image"].to(device=device, dtype=torch.float32)
             true_masks = batch["mask"].to(device=device, dtype=torch.long)
             _, _, _, segmap = net(images)
             pred = segmap.argmax(dim=1)
-            if not pred_unique:
-                pred_unique = sorted(int(v) for v in pred.unique().detach().cpu().tolist())
-                pred_fg_ratio = float((pred > 0).float().mean().item())
-            fg_dices.append(compute_mean_fg_dice(pred, true_masks, n_classes=n_classes))
+            pred_unique.update(int(v) for v in pred.unique().detach().cpu().tolist())
+            fg_pixels += float((pred > 0).sum().item())
+            total_pixels += float(pred.numel())
+
+            for cls in range(n_classes):
+                pred_c = (pred == cls)
+                true_c = (true_masks == cls)
+                intersections[cls] += float((pred_c & true_c).sum().item())
+                unions[cls] += float(pred_c.sum().item() + true_c.sum().item())
 
     net.train()
+    per_class_dice = {}
+    fg_dices = []
+    for cls in range(1, n_classes):
+        if unions[cls] > 0:
+            dice_cls = (2.0 * intersections[cls] + 1e-6) / (unions[cls] + 1e-6)
+            fg_dices.append(dice_cls)
+        else:
+            dice_cls = 0.0
+        per_class_dice[f"dice_{cls}"] = float(dice_cls)
+
     mean_fg_dice = float(np.mean(fg_dices)) if fg_dices else 0.0
-    return mean_fg_dice, pred_unique, pred_fg_ratio
+    pred_fg_ratio = float(fg_pixels / total_pixels) if total_pixels > 0 else 0.0
+    return per_class_dice, mean_fg_dice, sorted(pred_unique), pred_fg_ratio
 
 
 class SmokeFallbackNet(nn.Module):
@@ -556,11 +574,11 @@ def train(train_set,val_set,shapes,shapes_id,number_points):
 def train_smoke(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    smoke_epochs = 1
-    smoke_batch_size = 2
-    smoke_num_workers = 0
-    max_steps = 2
-    max_val_batches = 2
+    smoke_epochs = int(args.epochs) if args.epochs and args.epochs > 0 else 1
+    smoke_batch_size = int(args.batch_size) if args.batch_size and args.batch_size > 0 else 2
+    smoke_num_workers = int(args.num_workers) if args.num_workers is not None and args.num_workers >= 0 else 0
+    max_steps = int(args.max_steps) if args.max_steps and args.max_steps > 0 else 0
+    max_val_batches = int(args.max_val_batches) if args.max_val_batches and args.max_val_batches > 0 else 0
 
     data_root = Path(args.data_root)
     train_root = data_root / "train"
@@ -639,13 +657,14 @@ def train_smoke(args):
 
     logging.info(
         f"Smoke mode: epochs={smoke_epochs}, batch_size={smoke_batch_size}, "
-        f"num_workers={smoke_num_workers}, max_steps={max_steps}, max_val_batches={max_val_batches}"
+        f"num_workers={smoke_num_workers}, max_steps={max_steps if max_steps > 0 else 'all'}, "
+        f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}"
     )
 
     for epoch in range(1, smoke_epochs + 1):
         net.train()
-        for step, batch in enumerate(train_loader):
-            if step >= max_steps:
+        for step, batch in enumerate(train_loader, start=1):
+            if max_steps > 0 and step > max_steps:
                 break
 
             images = batch["image"].to(device=device, dtype=torch.float32)
@@ -674,17 +693,19 @@ def train_smoke(args):
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-            logging.info(f"train step {step + 1}/{max_steps} loss={loss.item():.6f}")
+            step_total = max_steps if max_steps > 0 else len(train_loader)
+            logging.info(f"epoch {epoch}/{smoke_epochs} train step {step}/{step_total} loss={loss.item():.6f}")
 
-        mean_fg_dice, pred_unique, pred_fg_ratio = evaluate_smoke(
+        per_class_dice, mean_fg_dice, pred_unique, pred_fg_ratio = evaluate_smoke(
             net,
             val_loader,
             device=device,
             n_classes=args.n_classes,
             max_val_batches=max_val_batches,
         )
-        logging.info(f"pred_unique={pred_unique} pred_fg_ratio={pred_fg_ratio:.6f}")
-        logging.info(f"mean_fg_dice={mean_fg_dice:.6f}")
+        logging.info(f"epoch {epoch}/{smoke_epochs} per_class_dice={per_class_dice}")
+        logging.info(f"epoch {epoch}/{smoke_epochs} pred_unique={pred_unique} pred_fg_ratio={pred_fg_ratio:.6f}")
+        logging.info(f"epoch {epoch}/{smoke_epochs} mean_fg_dice={mean_fg_dice:.6f}")
 
         if mean_fg_dice >= best_metric:
             best_metric = mean_fg_dice
@@ -705,6 +726,9 @@ def build_arg_parser():
     ap.add_argument("--n_classes", type=int, default=2)
     ap.add_argument("--in_channels", type=int, default=3)
     ap.add_argument("--mask_map", type=str, default="0:0,255:1")
+    ap.add_argument("--epochs", type=int, default=0)
+    ap.add_argument("--max_steps", type=int, default=0, help="0 means no limit per epoch")
+    ap.add_argument("--max_val_batches", type=int, default=0, help="0 means no limit for validation")
     ap.add_argument("--out_dir", type=str, default="./checkpoint")
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--num_workers", type=int, default=32)
