@@ -54,6 +54,16 @@ def parse_mask_map(mask_map_text: str) -> dict[int, int]:
     return mapping
 
 
+def parse_ce_weights(ce_weights_text: str, n_classes: int) -> list[float] | None:
+    text = (ce_weights_text or "").strip()
+    if not text:
+        return None
+    vals = [float(x.strip()) for x in text.split(",") if x.strip()]
+    if len(vals) != n_classes:
+        raise ValueError(f"--ce_weights expects {n_classes} values, got {len(vals)}: {vals}")
+    return vals
+
+
 class SmokePitDataset(Dataset):
     def __init__(
         self,
@@ -585,6 +595,7 @@ def train_smoke(args):
     val_root = data_root / "val"
 
     mask_map = parse_mask_map(args.mask_map)
+    ce_weights_vals = parse_ce_weights(args.ce_weights, args.n_classes)
     for src, dst in mask_map.items():
         if dst < 0 or dst >= args.n_classes:
             raise ValueError(f"mask_map value {src}:{dst} is outside [0, {args.n_classes - 1}]")
@@ -630,7 +641,10 @@ def train_smoke(args):
     criterion_lmks = nn.L1Loss()
     criterion_lmks_fine = nn.L1Loss()
     criterion_class = nn.BCELoss()
-    criterion_segmap = nn.CrossEntropyLoss()
+    ce_weights = None
+    if ce_weights_vals is not None:
+        ce_weights = torch.tensor(ce_weights_vals, dtype=torch.float32, device=device)
+    criterion_segmap = nn.CrossEntropyLoss(weight=ce_weights)
 
     train_loader = DataLoader(
         train_set,
@@ -660,6 +674,7 @@ def train_smoke(args):
         f"num_workers={smoke_num_workers}, max_steps={max_steps if max_steps > 0 else 'all'}, "
         f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}"
     )
+    logging.info(f"Using ce_weights: {ce_weights_vals if ce_weights_vals is not None else 'None'}")
 
     for epoch in range(1, smoke_epochs + 1):
         net.train()
@@ -726,6 +741,7 @@ def build_arg_parser():
     ap.add_argument("--n_classes", type=int, default=2)
     ap.add_argument("--in_channels", type=int, default=3)
     ap.add_argument("--mask_map", type=str, default="0:0,255:1")
+    ap.add_argument("--ce_weights", type=str, default="", help="Comma-separated CE class weights, e.g. 0.1,1.0,2.0")
     ap.add_argument("--epochs", type=int, default=0)
     ap.add_argument("--max_steps", type=int, default=0, help="0 means no limit per epoch")
     ap.add_argument("--max_val_batches", type=int, default=0, help="0 means no limit for validation")
