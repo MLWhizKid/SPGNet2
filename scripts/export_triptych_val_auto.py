@@ -4,6 +4,10 @@ from pathlib import Path
 import numpy as np
 import cv2
 import torch
+import itertools
+import torch.nn as nn
+import sys
+import types
 
 def parse_mask_map(s: str):
     mp = {}
@@ -31,6 +35,29 @@ def dice_for_class(pred, gt, c: int):
 
 def hmean(d1, d2):
     return float((2*d1*d2) / (d1 + d2 + 1e-8))
+
+def ensure_delira_stub():
+    try:
+        from delira.models import AbstractPyTorchNetwork  # noqa: F401
+        return
+    except Exception:
+        pass
+
+    if "delira.models" in sys.modules:
+        return
+
+    delira_mod = types.ModuleType("delira")
+    models_mod = types.ModuleType("delira.models")
+
+    class AbstractPyTorchNetwork(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    models_mod.AbstractPyTorchNetwork = AbstractPyTorchNetwork
+    delira_mod.models = models_mod
+    sys.modules["delira"] = delira_mod
+    sys.modules["delira.models"] = models_mod
+    print("[Compat] delira not found; using local stub for delira.models.AbstractPyTorchNetwork")
 
 def find_logits(output):
     if torch.is_tensor(output):
@@ -85,6 +112,72 @@ def load_ckpt(path: Path):
         raise RuntimeError(f"Unexpected ckpt content type: {type(sd)}")
     return sd, obj
 
+def _namespace_or_dict_to_dict(x):
+    if x is None:
+        return {}
+    if isinstance(x, dict):
+        return dict(x)
+    if hasattr(x, "__dict__"):
+        return dict(vars(x))
+    return {}
+
+def print_ckpt_key_shapes(sd: dict):
+    keys = [
+        "decoder.final_seg.weight",
+        "decoder.final_seg.bias",
+        "extrator_classification.fc.weight",
+        "extrator_classification.fc.bias",
+        "shapenet._model.shapenet_tail.4.weight",
+        "shapenet._model.shapenet_tail.4.bias",
+        "shapenet._out_layer._indices_shape_params",
+    ]
+    print("[CKPT Shapes]")
+    for k in keys:
+        if k in sd and torch.is_tensor(sd[k]):
+            print(f"  - {k}: {tuple(sd[k].shape)}")
+        else:
+            print(f"  - {k}: <missing>")
+
+def infer_n_evecs_from_ckpt(sd: dict, default_n_evecs: int = 28):
+    tail_key = "shapenet._model.shapenet_tail.4.weight"
+    if tail_key in sd and torch.is_tensor(sd[tail_key]) and sd[tail_key].dim() >= 1:
+        tail_out = int(sd[tail_key].shape[0])
+        if tail_out >= 4:
+            return int(tail_out - 4)
+    idx_key = "shapenet._out_layer._indices_shape_params"
+    if idx_key in sd and torch.is_tensor(sd[idx_key]):
+        return int(sd[idx_key].numel())
+    return int(default_n_evecs)
+
+def make_dummy_shape_prior(n_evecs: int, n_points: int, shape_k: int):
+    n_evecs = max(int(n_evecs), 1)
+    n_points = max(int(n_points), 4)
+    shape_k = max(int(shape_k), 1)
+    prior = np.zeros((n_evecs, n_points, 2, shape_k), dtype=np.float32)
+    t = np.linspace(0, 2 * np.pi, n_points, endpoint=False, dtype=np.float32)
+    circle = np.stack([(np.cos(t) + 1.0) / 2.0, (np.sin(t) + 1.0) / 2.0], axis=1)  # [N,2]
+    prior[0] = circle[:, :, None]
+    return torch.from_numpy(prior)
+
+def print_spgnet_signature_and_controls():
+    ensure_delira_stub()
+    from fusion_net.net import SPGNet
+
+    sig = inspect.signature(SPGNet.__init__)
+    print(f"[SPGNet.__init__] {sig}")
+    src = inspect.getsource(SPGNet.__init__)
+    if "Decoder(" in src and "num_classes=2" in src:
+        seg_ctrl = "decoder final_seg output is hard-coded to 2 via Decoder(..., num_classes=2)"
+    else:
+        seg_ctrl = "decoder final_seg output appears constructor-controlled"
+    if "resnet18(num_classes = shape_nclasses)" in src or "resnet18(num_classes=shape_nclasses)" in src:
+        shape_ctrl = "shape branch class/cluster output is controlled by shape_nclasses"
+    else:
+        shape_ctrl = "shape branch class/cluster control not confidently identified"
+    print(f"[SPGNet Controls] seg_head={seg_ctrl}")
+    print(f"[SPGNet Controls] shape_branch={shape_ctrl}")
+    return sig
+
 def infer_cfg_from_ckpt(sd: dict, fallback_points: int):
     # segmentation out channels
     seg_key = "decoder.final_seg.weight"
@@ -110,102 +203,173 @@ def infer_cfg_from_ckpt(sd: dict, fallback_points: int):
     if n_points is None:
         n_points = int(fallback_points)
 
-    return seg_out, shape_k, n_points
+    n_evecs = infer_n_evecs_from_ckpt(sd, default_n_evecs=28)
+    return seg_out, shape_k, n_points, n_evecs
 
-def build_spgnet_best_match(sd_ckpt: dict, in_channels: int, img_size: int, seg_out: int, shape_k: int, n_points_guess: int):
-    from fusion_net.net import SPGNet
+def _shape_of(sd: dict, key: str):
+    if key in sd and torch.is_tensor(sd[key]):
+        return tuple(sd[key].shape)
+    return None
 
-    sig = inspect.signature(SPGNet.__init__)
-    pnames = set(sig.parameters.keys())
-    pnames.discard("self")
+def ensure_final_seg_alignment(model, sd_ckpt: dict):
+    w_key, b_key = "decoder.final_seg.weight", "decoder.final_seg.bias"
+    if w_key not in sd_ckpt or not hasattr(model, "decoder") or not hasattr(model.decoder, "final_seg"):
+        return
+    ck_w = sd_ckpt[w_key]
+    if not torch.is_tensor(ck_w) or ck_w.dim() != 4:
+        return
+    ck_b = sd_ckpt.get(b_key, None)
+    layer = model.decoder.final_seg
+    if tuple(layer.weight.shape) == tuple(ck_w.shape):
+        return
+    out_c, in_c, kh, kw = map(int, ck_w.shape)
+    new_layer = nn.Conv2d(
+        in_channels=in_c,
+        out_channels=out_c,
+        kernel_size=(kh, kw),
+        stride=layer.stride,
+        padding=layer.padding,
+        dilation=layer.dilation,
+        groups=layer.groups,
+        bias=(ck_b is not None),
+        padding_mode=layer.padding_mode,
+    )
+    model.decoder.final_seg = new_layer
 
-    def pick(cands):
-        for c in cands:
-            if c in pnames:
-                return c
-        return None
-
-    in_name  = pick(["in_channels","n_channels","input_channels","channels"])
-    size_name= pick(["img_size","image_size","size"])
-    pts_name = pick(["number_point","number_points","num_points","n_points","n_point"])
-
-    seg_param_cands   = [n for n in ["num_classes","seg_classes","n_seg_classes","num_labels","nlabels","classes"] if n in pnames]
-    shape_param_cands = [n for n in ["shape_nclasses","shape_classes","num_clusters","n_clusters","k","fixed_k"] if n in pnames]
-
-    # ambiguous but commonly present
-    if "n_classes" in pnames:
-        seg_param_cands.append("n_classes")
-        shape_param_cands.append("n_classes")
-
-    # try multiple possible n_points values (cheap search)
-    pts_try = []
-    for v in [n_points_guess, 128, 64, 32, 24]:
-        if v not in pts_try and v is not None:
-            pts_try.append(int(v))
-
-    # keys we care most about matching
+def _score_model(sd_ckpt: dict, model_sd: dict):
     keys_critical = [
         "decoder.final_seg.weight","decoder.final_seg.bias",
         "extrator_classification.fc.weight","extrator_classification.fc.bias",
         "shapenet._model.shapenet_tail.4.weight","shapenet._model.shapenet_tail.4.bias",
         "shapenet._out_layer._indices_shape_params",
     ]
+    score = 0
+    for k in keys_critical:
+        s_ck = _shape_of(sd_ckpt, k)
+        s_md = _shape_of(model_sd, k)
+        if s_ck is not None and s_md is not None and s_ck != s_md:
+            score += 100 if "final_seg" in k else 10
+    return score
 
-    def score_model(m):
+def _kwargs_from_meta_args(meta_args: dict, pnames: set):
+    if not meta_args:
+        return {}
+    mapping = {
+        "in_channels": ["in_channels", "n_channels", "input_channels", "channels"],
+        "img_size": ["img_size", "image_size", "size"],
+        "n_classes": ["n_classes", "num_classes", "seg_classes", "classes"],
+        "shape_nclasses": ["shape_nclasses", "shape_classes", "num_clusters", "n_clusters", "k", "fixed_k"],
+        "n_evecs": ["n_evecs"],
+        "number_point": ["number_point", "number_points", "num_points", "n_points", "n_point"],
+    }
+    out = {}
+    for dst, srcs in mapping.items():
+        if dst not in pnames:
+            continue
+        for s in srcs:
+            if s in meta_args and meta_args[s] is not None:
+                out[dst] = meta_args[s]
+                break
+    return out
+
+def build_spgnet_best_match(
+    sd_ckpt: dict,
+    in_channels: int,
+    img_size: int,
+    seg_out: int,
+    shape_k: int,
+    n_points_guess: int,
+    n_evecs_guess: int,
+    meta_args: dict | None = None,
+):
+    ensure_delira_stub()
+    from fusion_net.net import SPGNet
+
+    sig = inspect.signature(SPGNet.__init__)
+    pnames = set(sig.parameters.keys())
+    pnames.discard("self")
+
+    def inject_shape_prior(kw: dict):
+        if "shape_prior" not in pnames or "shape_prior" in kw:
+            return kw
+        n_evecs = int(kw.get("n_evecs", n_evecs_guess))
+        n_points = int(kw.get("number_point", n_points_guess))
+        k = int(kw.get("shape_nclasses", shape_k))
+        kw = dict(kw)
+        kw["shape_prior"] = make_dummy_shape_prior(n_evecs, n_points, k)
+        return kw
+
+    def try_candidate(kw: dict, source: str, best_holder):
+        kw = inject_shape_prior(dict(kw))
+        try:
+            m = SPGNet(**kw)
+        except Exception:
+            return best_holder
+        ensure_final_seg_alignment(m, sd_ckpt)
         msd = m.state_dict()
-        score = 0
-        for k in keys_critical:
-            if k in sd_ckpt and k in msd:
-                if sd_ckpt[k].shape != msd[k].shape:
-                    # heavily penalize seg head mismatch
-                    score += 1000 if "final_seg" in k else 10
-        return score
+        seg_ok = _shape_of(msd, "decoder.final_seg.weight") == _shape_of(sd_ckpt, "decoder.final_seg.weight")
+        if not seg_ok:
+            return best_holder
+        sc = _score_model(sd_ckpt, msd)
+        if best_holder is None or sc < best_holder[0]:
+            return (sc, m, kw, source)
+        return best_holder
 
     best = None
 
-    # generate candidates
-    for pts in (pts_try if pts_name else [None]):
-        for seg_p in (seg_param_cands if seg_param_cands else [None]):
-            for shape_p in (shape_param_cands if shape_param_cands else [None]):
-                base = {}
-                if in_name:   base[in_name]   = in_channels
-                if size_name: base[size_name] = img_size
-                if pts_name:  base[pts_name]  = pts
+    # 1) Try ckpt args first (if present)
+    kwargs_from_args = _kwargs_from_meta_args(meta_args or {}, pnames)
+    for k, v in {
+        "in_channels": in_channels,
+        "img_size": img_size,
+        "n_classes": seg_out,
+        "shape_nclasses": shape_k,
+        "n_evecs": n_evecs_guess,
+        "number_point": n_points_guess,
+    }.items():
+        if k in pnames and k not in kwargs_from_args:
+            kwargs_from_args[k] = v
+    if kwargs_from_args:
+        best = try_candidate(kwargs_from_args, "args", best)
 
-                # case 1: seg and shape use different params
-                kw = dict(base)
-                if seg_p and seg_p != shape_p:
-                    kw[seg_p] = seg_out
-                if shape_p and shape_p != seg_p:
-                    kw[shape_p] = shape_k
+    # 2) Fallback search
+    candidates = []
+    in_list = [in_channels, 3, 1] if "in_channels" in pnames else [None]
+    size_list = [img_size, 256, 512] if "img_size" in pnames else [None]
+    cls_list = [seg_out, shape_k, 2, 3] if "n_classes" in pnames else [None]
+    shapek_list = [shape_k, 1, 3] if "shape_nclasses" in pnames else [None]
+    evec_list = [n_evecs_guess, 28, 16, 32, 1, 2] if "n_evecs" in pnames else [None]
+    pts_list = [n_points_guess, 128, 64] if "number_point" in pnames else [None]
 
-                # case 2: ambiguous param same -> try seg_out OR shape_k
-                cand_list = []
-                if seg_p and shape_p and seg_p == shape_p:
-                    kw1 = dict(base); kw1[seg_p] = seg_out
-                    kw2 = dict(base); kw2[seg_p] = shape_k
-                    cand_list = [kw1, kw2]
-                else:
-                    cand_list = [kw]
+    for vals in itertools.product(in_list, size_list, cls_list, shapek_list, evec_list, pts_list):
+        kw = {}
+        if "in_channels" in pnames and vals[0] is not None:
+            kw["in_channels"] = int(vals[0])
+        if "img_size" in pnames and vals[1] is not None:
+            kw["img_size"] = int(vals[1])
+        if "n_classes" in pnames and vals[2] is not None:
+            kw["n_classes"] = int(vals[2])
+        if "shape_nclasses" in pnames and vals[3] is not None:
+            kw["shape_nclasses"] = int(vals[3])
+        if "n_evecs" in pnames and vals[4] is not None:
+            kw["n_evecs"] = int(vals[4])
+        if "number_point" in pnames and vals[5] is not None:
+            kw["number_point"] = int(vals[5])
+        candidates.append(kw)
 
-                for ckw in cand_list:
-                    # remove None entries
-                    ckw = {k:v for k,v in ckw.items() if v is not None}
-                    try:
-                        m = SPGNet(**ckw)
-                    except Exception:
-                        continue
-                    sc = score_model(m)
-                    if best is None or sc < best[0]:
-                        best = (sc, m, ckw)
-
-                        # perfect match early stop
-                        if sc == 0:
-                            return best[1], best[2], best[0]
+    seen = set()
+    for kw in candidates:
+        ksig = tuple(sorted(kw.items()))
+        if ksig in seen:
+            continue
+        seen.add(ksig)
+        best = try_candidate(kw, "search", best)
+        if best is not None and best[0] == 0:
+            break
 
     if best is None:
-        raise RuntimeError("Failed to instantiate SPGNet with any candidate kwargs. Print SPGNet signature and adjust candidates.")
-    return best[1], best[2], best[0]
+        raise RuntimeError("Failed to instantiate SPGNet with decoder.final_seg shape matching checkpoint.")
+    return best[1], best[2], best[0], best[3]
 
 def load_forgiving(model, sd_ckpt: dict):
     msd = model.state_dict()
@@ -220,8 +384,10 @@ def load_forgiving(model, sd_ckpt: dict):
     missing, unexpected = model.load_state_dict(filtered, strict=False)
 
     # ensure seg head loaded, otherwise visualization is meaningless
-    if "decoder.final_seg.weight" in sd_ckpt and "decoder.final_seg.weight" not in filtered:
-        raise RuntimeError("Segmentation head did NOT match; cannot load decoder.final_seg.*. Need correct constructor args.")
+    needed = ["decoder.final_seg.weight", "decoder.final_seg.bias"]
+    for k in needed:
+        if k in sd_ckpt and k not in filtered:
+            raise RuntimeError(f"Segmentation head key did NOT match and was not loaded: {k}")
     return filtered, skipped, missing, unexpected
 
 def main():
@@ -253,18 +419,47 @@ def main():
         raise RuntimeError(f"No images in {img_dir}")
 
     sd_ckpt, meta = load_ckpt(Path(args.ckpt))
-    seg_out, shape_k, n_points = infer_cfg_from_ckpt(sd_ckpt, args.number_point)
-    print(f"[Infer] seg_out={seg_out} shape_k={shape_k} n_points_guess={n_points}")
+    meta_args = _namespace_or_dict_to_dict(meta.get("args")) if isinstance(meta, dict) else {}
+    print_ckpt_key_shapes(sd_ckpt)
+    print_spgnet_signature_and_controls()
+    seg_out, shape_k, n_points, n_evecs = infer_cfg_from_ckpt(sd_ckpt, args.number_point)
+    print(f"[Infer] seg_out={seg_out} shape_k={shape_k} n_points_guess={n_points} n_evecs_guess={n_evecs}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, used_kwargs, score = build_spgnet_best_match(sd_ckpt, args.in_channels, args.img_size, seg_out, shape_k, n_points)
+    model, used_kwargs, score, build_source = build_spgnet_best_match(
+        sd_ckpt=sd_ckpt,
+        in_channels=args.in_channels,
+        img_size=args.img_size,
+        seg_out=seg_out,
+        shape_k=shape_k,
+        n_points_guess=n_points,
+        n_evecs_guess=n_evecs,
+        meta_args=meta_args,
+    )
     model = model.to(device).eval()
-    print(f"[Build] used_kwargs={used_kwargs} match_score={score} device={device}")
+    print(f"[Build] source={build_source} used_kwargs={used_kwargs} match_score={score} device={device}")
+    model_sd = model.state_dict()
+    print("[Build Shapes]")
+    for k in [
+        "decoder.final_seg.weight",
+        "decoder.final_seg.bias",
+        "extrator_classification.fc.weight",
+        "extrator_classification.fc.bias",
+        "shapenet._model.shapenet_tail.4.weight",
+        "shapenet._model.shapenet_tail.4.bias",
+        "shapenet._out_layer._indices_shape_params",
+    ]:
+        if k in model_sd and torch.is_tensor(model_sd[k]):
+            print(f"  - {k}: {tuple(model_sd[k].shape)}")
+        else:
+            print(f"  - {k}: <missing>")
 
     filtered, skipped, missing, unexpected = load_forgiving(model, sd_ckpt)
     print(f"[Load] loaded={len(filtered)} skipped_shape_mismatch={len(skipped)} missing={len(missing)} unexpected={len(unexpected)}")
     if skipped:
         print("[Load] first skipped:", skipped[:10])
+    print(f"[Load] decoder.final_seg.weight loaded={('decoder.final_seg.weight' in filtered)}")
+    print(f"[Load] decoder.final_seg.bias loaded={('decoder.final_seg.bias' in filtered)}")
 
     rows = []
     with torch.no_grad():
