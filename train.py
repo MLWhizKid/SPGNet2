@@ -10,7 +10,7 @@ import torch.nn as nn
 from Active_shape_model import *
 from utils.data_loading import BasicDataset
 from pathlib import Path
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 import logging
 from tqdm import tqdm
 from torch import Tensor
@@ -70,6 +70,38 @@ def log_line(msg: str, use_pbar: bool):
         tqdm.write(msg)
     else:
         print(msg)
+
+
+def build_has_target_sampler(
+    train_set,
+    mask_map: dict[int, int],
+    sampler_target: int,
+    sampler_alpha: float,
+):
+    target_raw_values = sorted([raw for raw, mapped in mask_map.items() if mapped == sampler_target])
+    has_target_flags = []
+    weights = []
+
+    for sample in train_set.samples:
+        raw_mask = np.asarray(Image.open(sample["mask_path"]).convert("L"), dtype=np.uint8)
+        if target_raw_values:
+            has_target = bool(np.isin(raw_mask, target_raw_values).any())
+        else:
+            mapped_mask = np.full(raw_mask.shape, fill_value=-1, dtype=np.int64)
+            for raw, mapped in mask_map.items():
+                mapped_mask[raw_mask == raw] = mapped
+            has_target = bool((mapped_mask == sampler_target).any())
+
+        has_target_flags.append(has_target)
+        weights.append(1.0 + sampler_alpha if has_target else 1.0)
+
+    sampler = WeightedRandomSampler(
+        weights=torch.as_tensor(weights, dtype=torch.double),
+        num_samples=len(weights),
+        replacement=True,
+    )
+    n_has_target = int(sum(has_target_flags))
+    return sampler, n_has_target, len(weights), target_raw_values
 
 
 class SmokePitDataset(Dataset):
@@ -603,6 +635,8 @@ def train_smoke(args):
     use_dice_loss = bool(int(args.use_dice_loss))
     dice_include_background = bool(int(args.dice_include_background))
     dice_lambda = float(args.dice_lambda)
+    image_size = int(args.img_size) if args.img_size and args.img_size > 0 else 256
+    best_metric_name = args.best_metric
     log_every_steps = int(args.log_every_steps) if args.log_every_steps and args.log_every_steps > 0 else 0
     use_pbar = not args.no_pbar
 
@@ -615,12 +649,14 @@ def train_smoke(args):
     for src, dst in mask_map.items():
         if dst < 0 or dst >= args.n_classes:
             raise ValueError(f"mask_map value {src}:{dst} is outside [0, {args.n_classes - 1}]")
+    if best_metric_name not in {"mean_fg", "hmean", "min"}:
+        raise ValueError(f"Unsupported --best_metric: {best_metric_name}")
 
     root_logger = logging.getLogger()
     prev_log_level = root_logger.level
     root_logger.setLevel(logging.WARNING)
-    train_set = SmokePitDataset(train_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
-    val_set = SmokePitDataset(val_root, in_channels=args.in_channels, mask_map=mask_map, image_size=256)
+    train_set = SmokePitDataset(train_root, in_channels=args.in_channels, mask_map=mask_map, image_size=image_size)
+    val_set = SmokePitDataset(val_root, in_channels=args.in_channels, mask_map=mask_map, image_size=image_size)
     root_logger.setLevel(prev_log_level)
 
     raw_unique, mapped_unique = train_set.inspect_mapping(0)
@@ -644,7 +680,7 @@ def train_smoke(args):
         net = SPGNet(
             in_channels=args.in_channels,
             n_classes=args.n_classes,
-            img_size=256,
+            img_size=image_size,
             shape_nclasses=shape_nclasses,
             n_evecs=n_evecs,
             shape_prior=shape_prior,
@@ -666,10 +702,25 @@ def train_smoke(args):
         ce_weights = torch.tensor(ce_weights_vals, dtype=torch.float32, device=device)
     criterion_segmap = nn.CrossEntropyLoss(weight=ce_weights)
 
+    train_sampler = None
+    if args.sampler_mode == "has2":
+        train_sampler, n_has_target, n_total, target_raw_values = build_has_target_sampler(
+            train_set=train_set,
+            mask_map=mask_map,
+            sampler_target=args.sampler_target,
+            sampler_alpha=float(args.sampler_alpha),
+        )
+        log_line(
+            f"Sampler(has2): n_has_target={n_has_target}/{n_total}, alpha={float(args.sampler_alpha)}, "
+            f"target={args.sampler_target}, raw_values={target_raw_values}",
+            use_pbar=use_pbar,
+        )
+
     train_loader = DataLoader(
         train_set,
         batch_size=smoke_batch_size,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         drop_last=False,
         num_workers=smoke_num_workers,
         pin_memory=False,
@@ -687,13 +738,14 @@ def train_smoke(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     best_ckpt = out_dir / "best.pth"
     last_ckpt = out_dir / "last.pth"
-    best_metric = -1.0
+    best_score = -1.0
+    best_epoch = 0
 
     log_line(
         f"Smoke mode: epochs={smoke_epochs}, batch_size={smoke_batch_size}, "
         f"num_workers={smoke_num_workers}, max_steps={max_steps if max_steps > 0 else 'all'}, "
         f"max_val_batches={max_val_batches if max_val_batches > 0 else 'all'}, "
-        f"log_every_steps={log_every_steps}",
+        f"log_every_steps={log_every_steps}, img_size={image_size}",
         use_pbar=use_pbar,
     )
     log_line(f"Using ce_weights: {ce_weights_vals if ce_weights_vals is not None else 'None'}", use_pbar=use_pbar)
@@ -774,18 +826,30 @@ def train_smoke(args):
                 collapse_bg_epochs = 0
             collapse_flag = collapse_bg_epochs >= 2
 
-            if mean_fg_dice >= best_metric:
-                best_metric = mean_fg_dice
+            avg_loss = (epoch_loss / epoch_steps) if epoch_steps > 0 else 0.0
+            d1 = float(per_class_dice.get("dice_1", 0.0))
+            d2 = float(per_class_dice.get("dice_2", 0.0))
+            mean_fg = (d1 + d2) / 2.0
+            hmean = (2.0 * d1 * d2) / (d1 + d2 + 1e-8)
+            min12 = min(d1, d2)
+
+            if best_metric_name == "mean_fg":
+                current_score = mean_fg
+            elif best_metric_name == "hmean":
+                current_score = hmean
+            else:
+                current_score = min12
+
+            if current_score >= best_score:
+                best_score = current_score
+                best_epoch = epoch
                 torch.save(net.state_dict(), str(best_ckpt))
 
-            avg_loss = (epoch_loss / epoch_steps) if epoch_steps > 0 else 0.0
-            dice1 = per_class_dice.get("dice_1", 0.0)
-            dice2 = per_class_dice.get("dice_2", 0.0)
             summary = (
                 f"epoch {epoch}/{smoke_epochs} avg_loss={avg_loss:.6f} "
-                f"dice1={dice1:.6f} dice2={dice2:.6f} mean_fg_dice={mean_fg_dice:.6f} "
+                f"d1={d1:.6f} d2={d2:.6f} mean_fg={mean_fg:.6f} hmean={hmean:.6f} min12={min12:.6f} "
                 f"pred_fg_ratio={pred_fg_ratio:.6f} gt_fg_ratio={gt_fg_ratio:.6f} "
-                f"best_score={best_metric:.6f}"
+                f"best_metric={best_metric_name} best_score={best_score:.6f} best_epoch={best_epoch}"
             )
             if collapse_flag:
                 summary += " warning=collapse_to_background"
@@ -794,9 +858,10 @@ def train_smoke(args):
                 epoch_pbar.set_postfix(
                     {
                         "loss": f"{avg_loss:.4f}",
-                        "mfg": f"{mean_fg_dice:.4f}",
+                        "mfg": f"{mean_fg:.4f}",
+                        "hmg": f"{hmean:.4f}",
                         "pfg": f"{pred_fg_ratio:.4f}",
-                        "best": f"{best_metric:.4f}",
+                        "best": f"{best_score:.4f}",
                     }
                 )
                 epoch_pbar.update(1)
@@ -817,11 +882,16 @@ def build_arg_parser():
     ap.add_argument("--data_root", type=str, default="", help="Prepared data root containing train/ and val/")
     ap.add_argument("--n_classes", type=int, default=2)
     ap.add_argument("--in_channels", type=int, default=3)
+    ap.add_argument("--img_size", type=int, default=256)
     ap.add_argument("--mask_map", type=str, default="0:0,255:1")
     ap.add_argument("--ce_weights", type=str, default="", help="Comma-separated CE class weights, e.g. 0.1,1.0,2.0")
     ap.add_argument("--use_dice_loss", type=int, default=1, help="1 to use multiclass Dice with CE, 0 to disable")
     ap.add_argument("--dice_include_background", type=int, default=0, help="1 to include bg class in Dice")
     ap.add_argument("--dice_lambda", type=float, default=1.0, help="Dice loss weight")
+    ap.add_argument("--best_metric", type=str, default="mean_fg", choices=["mean_fg", "hmean", "min"])
+    ap.add_argument("--sampler_mode", type=str, default="none", choices=["none", "has2"])
+    ap.add_argument("--sampler_alpha", type=float, default=3.0)
+    ap.add_argument("--sampler_target", type=int, default=2)
     ap.add_argument("--epochs", type=int, default=0)
     ap.add_argument("--log_every_steps", type=int, default=0, help="0 disables step logs")
     ap.add_argument("--no_pbar", action="store_true", help="Disable tqdm progress bar")
