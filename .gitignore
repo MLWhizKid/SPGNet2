@@ -1,0 +1,26 @@
+﻿# ===== local run artifacts / temp data =====
+_tmp/
+runs/
+
+# model checkpoints (usually huge)
+*.pth
+*.pt
+*.ckpt
+
+# logs / arrays
+*.log
+*.npy
+
+# IMPORTANT: do NOT ignore all .png/.csv globally unless you are 100% sure
+# If you only want to ignore generated images/csv inside _tmp or runs, use:
+_tmp/**/*.png
+runs/**/*.png
+_tmp/**/*.csv
+runs/**/*.csv
+# ===== python cache =====
+__pycache__/
+*.pyc
+*.pyo
+
+# (optional) editor / tooling
+.vscode/
