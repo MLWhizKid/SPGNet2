@@ -1,18 +1,17 @@
-﻿import argparse, random, csv
+import argparse, random, csv
+import sys
 from pathlib import Path
 
 import numpy as np
 import cv2
 import torch
 
-def parse_mask_map(s: str):
-    mp = {}
-    if not s:
-        return mp
-    for item in s.split(","):
-        k,v = item.split(":")
-        mp[int(k.strip())] = int(v.strip())
-    return mp
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from utils.mask_map_utils import resolve_mask_map
+from utils.path_resolver import Layout, print_resolved, resolve_dirs, resolve_split_root
 
 def map_mask_raw_to_mapped(msk_raw: np.ndarray, mp: dict):
     # msk_raw: grayscale raw values (e.g., 0/120/240)
@@ -111,10 +110,12 @@ def load_ckpt(path: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data_root", required=True, help=".../val OR ... (with val/)")
+    ap.add_argument("--data_root", required=True, help="dataset-root or split-root")
+    ap.add_argument("--split", type=str, default="val", choices=["train", "val"])
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--mask_map", default="0:0,120:1,240:2")
+    ap.add_argument("--mask_map", default="auto", help="mapping like 0:0,120:1,240:2 or auto")
+    ap.add_argument("--mask_auto_samples", type=int, default=20)
     ap.add_argument("--img_size", type=int, default=256)
     ap.add_argument("--in_channels", type=int, default=3)
     ap.add_argument("--n_classes", type=int, default=3)
@@ -122,17 +123,36 @@ def main():
     ap.add_argument("--num_best", type=int, default=4)
     ap.add_argument("--num_worst", type=int, default=4)
     ap.add_argument("--num_rand", type=int, default=4)
+    ap.add_argument("--train_name", type=str, default="train")
+    ap.add_argument("--val_name", type=str, default="val")
+    ap.add_argument("--img_dir", type=str, default="imgs")
+    ap.add_argument("--mask_dir", type=str, default="masks")
+    ap.add_argument("--lmk_dir", type=str, default="lmks")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    mp = parse_mask_map(args.mask_map)
-
-    root = Path(args.data_root)
-    val_root = root if (root / "imgs").exists() else (root / "val")
-    img_dir = val_root / "imgs"
-    msk_dir = val_root / "masks"
+    layout = Layout(
+        train_name=args.train_name,
+        val_name=args.val_name,
+        img_dir=args.img_dir,
+        mask_dir=args.mask_dir,
+        lmk_dir=args.lmk_dir,
+    )
+    split_root = resolve_split_root(Path(args.data_root), args.split, layout=layout)
+    dirs = resolve_dirs(split_root, layout=layout)
+    print(print_resolved(Path(args.data_root), args.split, layout=layout))
+    img_dir = dirs.images_dir
+    msk_dir = dirs.masks_dir
     assert img_dir.exists(), f"Missing: {img_dir}"
     assert msk_dir.exists(), f"Missing: {msk_dir}"
+    mp, raw_unique, n_auto = resolve_mask_map(
+        args.mask_map,
+        msk_dir,
+        n_classes=args.n_classes,
+        sample_n=int(args.mask_auto_samples),
+    )
+    map_src = "auto" if str(args.mask_map).strip().lower() == "auto" else "explicit"
+    print(f"[mask_map] source={map_src} sampled_masks={n_auto} raw_unique={raw_unique} mapping={mp}")
 
     # collect ids by images
     imgs = sorted([p for p in img_dir.glob("*") if p.is_file()])

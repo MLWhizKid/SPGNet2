@@ -12,11 +12,26 @@ You should download the datasets mentioned in the paper from the following links
 
 If necessary, run the code in ./dataset/split_masks.py to pre-separate the connected components.
 
-Next, run the code in ./dataset/LMK_dataset.py to generate the landmarks data. You can also adjust the number of shape points in this file.
+Supported data layouts:
 ```text
-cd dataset
+dataset-root:
+  <data_root>/
+    train/{imgs,masks,lmks}
+    val/{imgs,masks,lmks}
 
-python LMK_dataset.py
+split-root:
+  <data_root>/{imgs,masks,lmks}
+```
+
+Recommended landmark generation (`.npy`, normalized to [0,1]):
+```text
+python scripts/gen_lmks_from_masks.py --data_root ./dataset --split train --n_points 128 --lmk_ext .npy
+python scripts/gen_lmks_from_masks.py --data_root ./dataset --split val   --n_points 128 --lmk_ext .npy
+```
+
+Legacy-compatible generator (supports `.npy` or `.pts`):
+```text
+python dataset/LMK_dataset.py --data_root ./dataset --split train --out_ext .npy --n_points 128
 ```
 
 ## 2. Environment
@@ -25,11 +40,25 @@ pip install -r requirements.txt
 ```
 
 ## 3. Training
-You can set the hyperparameters in train.py according to your preferences.
-
+Smoke training (path-resolved):
 ```text
-python train.py
+python train.py --smoke --data_root ./dataset --mask_map auto --epochs 1 --max_steps 1 --max_val_batches 1 --out_dir ./_tmp/smoke_run
 ```
+
+Legacy/non-smoke path is also wired to `--data_root` and resolver layout args:
+```text
+python train.py --data_root ./dataset
+```
+
+Export validation triptych (same resolver contract):
+```text
+python scripts/export_triptych_val_auto.py --data_root ./dataset --split val --ckpt ./_tmp/smoke_run/best.pth --out_dir ./_tmp/triptych --mask_map auto
+```
+
+Key options:
+- `--mask_map auto` (recommended) or explicit mapping (e.g. `0:0,120:1,240:2`)
+- `--lmk_format auto|npy|pts` (default `auto`)
+- `--allow_mask_fallback_png 1` only when you need legacy fallback behavior
 
 ## 4. Citation
 ```text

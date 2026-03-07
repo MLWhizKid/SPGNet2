@@ -24,3 +24,6 @@ __pycache__/
 
 # (optional) editor / tooling
 .vscode/
+
+# wandb artifacts
+wandb/

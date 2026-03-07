@@ -1,4 +1,4 @@
-﻿import argparse, random, csv, inspect
+import argparse, random, csv, inspect, os
 from pathlib import Path
 
 import numpy as np
@@ -9,14 +9,107 @@ import torch.nn as nn
 import sys
 import types
 
-def parse_mask_map(s: str):
-    mp = {}
-    if not s:
-        return mp
-    for item in s.split(","):
-        k,v = item.split(":")
-        mp[int(k.strip())] = int(v.strip())
-    return mp
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from utils.mask_map_utils import resolve_mask_map
+from utils.path_resolver import Layout, print_resolved, resolve_dirs, resolve_split_root
+
+def _patch_wandb_core_path_for_windows(wandb, out_dir: Path):
+    if os.name != "nt":
+        return None
+    try:
+        core_path = Path(str(wandb.util.get_core_path()))
+    except Exception:
+        return None
+    if not core_path.exists():
+        return None
+
+    target = core_path
+    if core_path.suffix.lower() != ".exe":
+        preferred = core_path.with_suffix(".exe")
+        candidates = [preferred, out_dir / "wandb-core.exe"]
+        target = None
+        for dst in candidates:
+            try:
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(core_path.read_bytes())
+                target = dst
+                break
+            except Exception:
+                continue
+        if target is None:
+            return None
+
+    patched = str(target)
+    try:
+        wandb.util.get_core_path = (lambda p=patched: p)
+    except Exception:
+        pass
+    try:
+        from wandb.sdk.lib.service import service_process as _wb_service_process  # type: ignore
+        _wb_service_process.get_core_path = (lambda p=patched: p)
+    except Exception:
+        pass
+    return patched
+
+
+def init_wandb_run(args, out_dir: Path, extra_config: dict):
+    if not bool(int(args.use_wandb)):
+        return None, None
+    try:
+        import wandb  # type: ignore
+    except Exception as e:
+        raise ImportError("W&B is enabled but 'wandb' is not installed. Install with: pip install wandb") from e
+
+    if not hasattr(wandb, "init"):
+        wb_file = getattr(wandb, "__file__", None)
+        wb_path = str(wb_file) if wb_file is not None else "<namespace/no __file__>"
+        hint = (
+            "Imported module 'wandb' is not the official SDK "
+            f"(module_path={wb_path}). "
+            "This often happens when the current env has no wandb package and the local './wandb' run folder "
+            "is imported as a namespace package. "
+            "Fix in current env:\n"
+            "  python -m pip install -U wandb\n"
+            "  python -m wandb login"
+        )
+        raise ImportError(hint)
+
+    tags = [t.strip() for t in str(args.wandb_tags).split(",") if t.strip()]
+    run_name = str(args.wandb_name).strip() or out_dir.name
+    wb_kwargs = {
+        "project": args.wandb_project,
+        "name": run_name,
+        "mode": args.wandb_mode,
+        "config": extra_config,
+        "tags": tags,
+        "job_type": "export",
+    }
+    entity = str(args.wandb_entity).strip()
+    if entity:
+        wb_kwargs["entity"] = entity
+
+    patched_core = _patch_wandb_core_path_for_windows(wandb, out_dir=out_dir)
+    if patched_core:
+        print(f"W&B core path patched for Windows: {patched_core}")
+    print("W&B export will reuse existing local credentials if already logged in (no relogin needed).")
+    run = wandb.init(**wb_kwargs)
+    return run, wandb
+
+
+def _is_wandb_auth_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return (
+        ("401" in msg)
+        or ("permission_error" in msg)
+        or ("not logged in" in msg)
+        or ("unauthorized" in msg)
+        or ("api key" in msg)
+    )
+
 
 def map_mask_raw_to_mapped(msk_raw: np.ndarray, mp: dict):
     if not mp:
@@ -280,6 +373,8 @@ def build_spgnet_best_match(
     shape_k: int,
     n_points_guess: int,
     n_evecs_guess: int,
+    prior_inject: bool = False,
+    alpha_init: float = 0.0,
     meta_args: dict | None = None,
 ):
     ensure_delira_stub()
@@ -326,6 +421,8 @@ def build_spgnet_best_match(
         "shape_nclasses": shape_k,
         "n_evecs": n_evecs_guess,
         "number_point": n_points_guess,
+        "prior_inject": int(prior_inject),
+        "alpha_init": float(alpha_init),
     }.items():
         if k in pnames and k not in kwargs_from_args:
             kwargs_from_args[k] = v
@@ -392,25 +489,77 @@ def load_forgiving(model, sd_ckpt: dict):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data_root", required=True, help=".../val OR root containing val/")
+    ap.add_argument("--data_root", required=True, help="dataset-root or split-root")
+    ap.add_argument("--split", type=str, default="val", choices=["train", "val"])
+    ap.add_argument("--seg_only", type=int, default=0, help="1 uses segmentation-only forward path.")
+    ap.add_argument("--prior_forward", type=int, default=1, help="1 enables prior forward path when seg_only=0; 0 bypasses prior/lmk branch.")
+    ap.add_argument(
+        "--prior_mix_mode",
+        type=str,
+        default="sigmoid",
+        choices=["sigmoid", "softmax", "uniform"],
+        help="Prior mixture mode for SPGNet forward when seg_only=0.",
+    )
+    ap.add_argument("--prior_inject", type=int, default=0, help="1 enables explicit prior->seg logit bias injection.")
+    ap.add_argument("--alpha_init", type=float, default=0.0, help="Init alpha used only when building a model that lacks this param.")
+    ap.add_argument(
+        "--prior_bias_mode",
+        type=str,
+        default="split_halves",
+        choices=["split_halves", "all_fg_shared"],
+        help="Prior logit-bias map mode used by SPGNet forward when prior_inject=1.",
+    )
+    ap.add_argument(
+        "--prior_bias_use_refined",
+        type=int,
+        default=1,
+        help="1 uses corse2fine_lmks[-1] for prior bias; 0 uses coarse lmks.",
+    )
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--mask_map", default="0:0,120:1,240:2")
+    ap.add_argument("--mask_map", default="auto", help="mapping like 0:0,120:1,240:2 or auto")
+    ap.add_argument("--mask_auto_samples", type=int, default=20)
     ap.add_argument("--img_size", type=int, default=256)
     ap.add_argument("--in_channels", type=int, default=3)
     ap.add_argument("--number_point", type=int, default=128)  # fallback only
     ap.add_argument("--num_best", type=int, default=4)
     ap.add_argument("--num_worst", type=int, default=4)
     ap.add_argument("--num_rand", type=int, default=4)
+    ap.add_argument("--train_name", type=str, default="train")
+    ap.add_argument("--val_name", type=str, default="val")
+    ap.add_argument("--img_dir", type=str, default="imgs")
+    ap.add_argument("--mask_dir", type=str, default="masks")
+    ap.add_argument("--lmk_dir", type=str, default="lmks")
+    ap.add_argument("--use_wandb", type=int, default=0, help="1 enables Weights & Biases logging.")
+    ap.add_argument("--wandb_project", type=str, default="spgnet2-export", help="W&B project name.")
+    ap.add_argument("--wandb_entity", type=str, default="", help="W&B entity/team (optional).")
+    ap.add_argument("--wandb_name", type=str, default="", help="W&B run name (default: out_dir basename).")
+    ap.add_argument("--wandb_tags", type=str, default="", help="Comma-separated W&B tags.")
+    ap.add_argument("--wandb_mode", type=str, default="online", choices=["online", "offline", "disabled"], help="W&B mode.")
     args = ap.parse_args()
+    seg_only = bool(int(args.seg_only))
+    prior_forward = bool(int(args.prior_forward))
+    prior_mix_mode = str(args.prior_mix_mode).strip().lower()
+    prior_inject = bool(int(args.prior_inject))
+    alpha_init = float(args.alpha_init)
+    prior_bias_mode = str(args.prior_bias_mode).strip().lower()
+    prior_bias_use_refined = bool(int(args.prior_bias_use_refined))
 
     out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    mp = parse_mask_map(args.mask_map)
-
-    root = Path(args.data_root)
-    val_root = root if (root / "imgs").exists() else (root / "val")
-    img_dir = val_root / "imgs"
-    msk_dir = val_root / "masks"
+    wandb_run = None
+    wandb_mod = None
+    layout = Layout(
+        train_name=args.train_name,
+        val_name=args.val_name,
+        img_dir=args.img_dir,
+        mask_dir=args.mask_dir,
+        lmk_dir=args.lmk_dir,
+    )
+    split_root = resolve_split_root(Path(args.data_root), args.split, layout=layout)
+    dirs = resolve_dirs(split_root, layout=layout)
+    print(print_resolved(Path(args.data_root), args.split, layout=layout))
+    img_dir = dirs.images_dir
+    msk_dir = dirs.masks_dir
     assert img_dir.exists(), f"Missing: {img_dir}"
     assert msk_dir.exists(), f"Missing: {msk_dir}"
 
@@ -424,6 +573,66 @@ def main():
     print_spgnet_signature_and_controls()
     seg_out, shape_k, n_points, n_evecs = infer_cfg_from_ckpt(sd_ckpt, args.number_point)
     print(f"[Infer] seg_out={seg_out} shape_k={shape_k} n_points_guess={n_points} n_evecs_guess={n_evecs}")
+    mp, raw_unique, n_auto = resolve_mask_map(
+        args.mask_map,
+        msk_dir,
+        n_classes=int(seg_out),
+        sample_n=int(args.mask_auto_samples),
+    )
+    map_src = "auto" if str(args.mask_map).strip().lower() == "auto" else "explicit"
+    print(f"[mask_map] source={map_src} sampled_masks={n_auto} raw_unique={raw_unique} mapping={mp}")
+
+    wandb_cfg = {
+        "script": "scripts/export_triptych_val_auto.py",
+        "data_root": str(Path(args.data_root)),
+        "split": str(args.split),
+        "split_root": str(split_root),
+        "img_dir": str(img_dir),
+        "mask_dir": str(msk_dir),
+        "ckpt": str(Path(args.ckpt)),
+        "out_dir": str(out_dir),
+        "seg_only": int(seg_only),
+        "prior_forward": int(prior_forward),
+        "prior_mix_mode": prior_mix_mode,
+        "prior_inject": int(prior_inject),
+        "alpha_init": float(alpha_init),
+        "prior_bias_mode": prior_bias_mode,
+        "prior_bias_use_refined": int(prior_bias_use_refined),
+        "img_size": int(args.img_size),
+        "in_channels": int(args.in_channels),
+        "n_classes": int(seg_out),
+        "shape_k": int(shape_k),
+        "n_points_guess": int(n_points),
+        "n_evecs_guess": int(n_evecs),
+        "mask_map": ",".join([f"{k}:{v}" for k, v in sorted(mp.items())]),
+        "mask_map_source": map_src,
+        "mask_raw_unique_auto": raw_unique,
+        "mask_auto_samples": int(n_auto),
+        "num_images": int(len(imgs)),
+    }
+    try:
+        wandb_run, wandb_mod = init_wandb_run(args, out_dir=out_dir, extra_config=wandb_cfg)
+        if wandb_run is not None:
+            print(f"[W&B] enabled: project={args.wandb_project}, run={wandb_run.name}, mode={args.wandb_mode}")
+    except Exception as e:
+        wandb_run = None
+        wandb_mod = None
+        if str(args.wandb_mode).strip().lower() == "online" and _is_wandb_auth_error(e):
+            print("WARNING: W&B online auth failed; retrying in offline mode. Fix auth with: python -m wandb login --relogin")
+            old_mode = args.wandb_mode
+            args.wandb_mode = "offline"
+            try:
+                wandb_run, wandb_mod = init_wandb_run(args, out_dir=out_dir, extra_config=wandb_cfg)
+                if wandb_run is not None:
+                    print(f"[W&B] fallback enabled: project={args.wandb_project}, run={wandb_run.name}, mode=offline")
+            except Exception as e2:
+                wandb_run = None
+                wandb_mod = None
+                print(f"WARNING: W&B offline fallback failed, continue without W&B. error={e2}")
+            finally:
+                args.wandb_mode = old_mode
+        if wandb_run is None:
+            print(f"WARNING: W&B init failed, continue without W&B. error={e}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, used_kwargs, score, build_source = build_spgnet_best_match(
@@ -434,10 +643,15 @@ def main():
         shape_k=shape_k,
         n_points_guess=n_points,
         n_evecs_guess=n_evecs,
+        prior_inject=prior_inject,
+        alpha_init=alpha_init,
         meta_args=meta_args,
     )
     model = model.to(device).eval()
-    print(f"[Build] source={build_source} used_kwargs={used_kwargs} match_score={score} device={device}")
+    used_kwargs_log = dict(used_kwargs)
+    if "shape_prior" in used_kwargs_log and torch.is_tensor(used_kwargs_log["shape_prior"]):
+        used_kwargs_log["shape_prior"] = f"tensor(shape={tuple(used_kwargs_log['shape_prior'].shape)})"
+    print(f"[Build] source={build_source} used_kwargs={used_kwargs_log} match_score={score} device={device} seg_only={int(seg_only)}")
     model_sd = model.state_dict()
     print("[Build Shapes]")
     for k in [
@@ -480,8 +694,19 @@ def main():
             x = (img.astype(np.float32)/255.0)
             x = torch.from_numpy(x).permute(2,0,1).unsqueeze(0).to(device)
 
-            out = model(x)
-            logits = find_logits(out)
+            if seg_only:
+                out = model(x, seg_only=True)
+                logits = out if (torch.is_tensor(out) and out.dim() == 4) else find_logits(out)
+            else:
+                out = model(
+                    x,
+                    prior_forward=prior_forward,
+                    prior_mix_mode=prior_mix_mode,
+                    prior_inject=prior_inject,
+                    prior_bias_mode=prior_bias_mode,
+                    prior_bias_use_refined=prior_bias_use_refined,
+                )
+                logits = find_logits(out)
             pred = torch.argmax(logits, dim=1).squeeze(0).detach().cpu().numpy().astype(np.int64)
 
             d1 = dice_for_class(pred, gt, 1)
@@ -502,6 +727,7 @@ def main():
 
     picks = [("best", r) for r in best] + [("worst", r) for r in worst] + [("rand", r) for r in rand] + [("median", mid)]
 
+    wandb_triptychs = []
     for tag, r in picks:
         img = read_img_rgb(Path(r["img"]), args.img_size)
         msk_raw = read_mask_gray(Path(r["mask"]), args.img_size)
@@ -510,8 +736,19 @@ def main():
         x = (img.astype(np.float32)/255.0)
         x = torch.from_numpy(x).permute(2,0,1).unsqueeze(0).to(device)
         with torch.no_grad():
-            out = model(x)
-            logits = find_logits(out)
+            if seg_only:
+                out = model(x, seg_only=True)
+                logits = out if (torch.is_tensor(out) and out.dim() == 4) else find_logits(out)
+            else:
+                out = model(
+                    x,
+                    prior_forward=prior_forward,
+                    prior_mix_mode=prior_mix_mode,
+                    prior_inject=prior_inject,
+                    prior_bias_mode=prior_bias_mode,
+                    prior_bias_use_refined=prior_bias_use_refined,
+                )
+                logits = find_logits(out)
             pred = torch.argmax(logits, dim=1).squeeze(0).detach().cpu().numpy().astype(np.int64)
 
         ov = overlay_pred(img, pred, alpha=0.45)
@@ -521,6 +758,9 @@ def main():
         bgr = cv2.cvtColor(panel, cv2.COLOR_RGB2BGR)
         fn = f"{tag}_{r['id']}_h{r['hmean']:.3f}_d1{r['d1']:.3f}_d2{r['d2']:.3f}.png"
         cv2.imwrite(str(out_dir / fn), bgr)
+        if wandb_run is not None and wandb_mod is not None:
+            caption = f"{tag} | id={r['id']} | h={r['hmean']:.4f} d1={r['d1']:.4f} d2={r['d2']:.4f}"
+            wandb_triptychs.append(wandb_mod.Image(panel, caption=caption))
 
     csv_path = out_dir / "val_per_image_scores.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -537,6 +777,47 @@ def main():
     print(f"[MID]  {mid['id']} h={mid['hmean']:.4f} d1={mid['d1']:.4f} d2={mid['d2']:.4f}")
     print(f"[WORST]{rows_sorted[-1]['id']} h={rows_sorted[-1]['hmean']:.4f} d1={rows_sorted[-1]['d1']:.4f} d2={rows_sorted[-1]['d2']:.4f}")
     print("Saved triptychs to:", out_dir)
+
+    if wandb_run is not None and wandb_mod is not None:
+        try:
+            summary_log = {
+                "val/mean_d1": float(d1m),
+                "val/mean_d2": float(d2m),
+                "val/mean_hmean": float(hmm),
+                "val/n_images": int(len(rows_sorted)),
+            }
+            if rows_sorted:
+                summary_log["val/top_hmean"] = float(rows_sorted[0]["hmean"])
+                summary_log["val/worst_hmean"] = float(rows_sorted[-1]["hmean"])
+            wandb_run.log(summary_log)
+
+            table = wandb_mod.Table(columns=["id", "d1", "d2", "hmean", "img", "mask"])
+            for r in rows_sorted:
+                table.add_data(
+                    str(r["id"]),
+                    float(r["d1"]),
+                    float(r["d2"]),
+                    float(r["hmean"]),
+                    str(r["img"]),
+                    str(r["mask"]),
+                )
+            wandb_run.log({"export/per_image_scores": table})
+            if wandb_triptychs:
+                wandb_run.log({"export/triptychs": wandb_triptychs})
+
+            wandb_run.summary["top_id"] = str(rows_sorted[0]["id"])
+            wandb_run.summary["mid_id"] = str(mid["id"])
+            wandb_run.summary["worst_id"] = str(rows_sorted[-1]["id"])
+            wandb_run.summary["csv_path"] = str(csv_path)
+            wandb_run.summary["triptych_dir"] = str(out_dir)
+            print("[W&B] logged summary/table/triptychs")
+        except Exception as e:
+            print(f"WARNING: W&B logging failed (continue). error={e}")
+        finally:
+            try:
+                wandb_run.finish()
+            except Exception as e:
+                print(f"WARNING: W&B finish failed. error={e}")
 
 if __name__ == "__main__":
     main()
